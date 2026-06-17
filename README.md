@@ -184,6 +184,21 @@ To view interactive walkthroughs of eleven real-world automated scenarios, check
 
 ---
 
+## Bundled Skill: AI Video Generation
+
+This fork ships an extra [Claude Code](https://claude.com/claude-code) skill that builds on top of the CLI: [`cloude-colab-video-gen`](cloude-colab-video-gen/). It turns one or more still **keyframe images** into a short photorealistic **video clip**, rendered on a rented **Colab T4 GPU** and pulled back to your local machine — driving provision → generate → retrieve end-to-end in a single auto-stopping `colab run`.
+
+```bash
+# Animate one keyframe into a short clip
+cloude-colab-video-gen/scripts/run_video.sh -o out.mp4 \
+  -s "a tall ship on the open sea, photorealistic, cinematic" \
+  keyframe.png "aerial drone slowly pushing in, waves rolling, sails billowing"
+```
+
+It also supports multi-shot sequences (N keyframes → N animated shots → crossfade-stitched into one mp4). See [`cloude-colab-video-gen/SKILL.md`](cloude-colab-video-gen/SKILL.md) for the full usage, tuning knobs, and troubleshooting notes.
+
+---
+
 ## Contributing
 
 Feedback and contributions are welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) for details.
