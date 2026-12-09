@@ -237,6 +237,17 @@ def run_command(
         Optional[float],
         typer.Option("--timeout", help="Timeout in seconds for code execution"),
     ] = 30.0,
+    assign_timeout: Annotated[
+        Optional[float],
+        typer.Option(
+            "--assign-timeout",
+            help=(
+                "HTTP timeout in seconds for allocating the VM (the assignment "
+                "request). Default: the HTTP session default, 120 s; a TPU can "
+                "take longer, e.g. --assign-timeout 600."
+            ),
+        ),
+    ] = None,
 ):
     """Run a Python script on a fresh Colab VM, then release the VM
 
@@ -263,7 +274,10 @@ def run_command(
     typer.echo(f"[colab] Creating session '{name}'...", err=True)
     try:
         res = state.client.assign(
-            uuid.uuid4(), variant=variant, accelerator=accelerator
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            timeout=assign_timeout,
         )
     except ColabRequestError as e:
         # Mirror `colab new`'s friendly accelerator-quota message.

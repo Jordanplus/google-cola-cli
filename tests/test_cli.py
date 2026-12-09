@@ -563,3 +563,24 @@ def test_cli_new_non_400_error_propagates(mock_client, mock_store):
     # Should not present the 400-specific friendly text
     assert "quota" not in result.output.lower()
     mock_store.add.assert_not_called()
+
+
+def test_cli_new_assign_timeout_flag(mock_client, mock_store):
+    """`colab new --assign-timeout 600` passes 600 s to the assignment request;
+    without the flag the timeout is None (HTTP session default)."""
+    mock_res = MagicMock()
+    mock_res.__class__ = PostAssignmentResponse
+    mock_res.runtime_proxy_info.token = "t1"
+    mock_res.runtime_proxy_info.url = "u1"
+    mock_res.endpoint = "e1"
+    mock_client.assign.return_value = mock_res
+
+    result = runner.invoke(app, ["new", "--tpu", "v6e1", "--assign-timeout", "600"])
+    assert result.exit_code == 0, result.output
+    _, kwargs = mock_client.assign.call_args
+    assert kwargs["timeout"] == 600.0
+
+    result = runner.invoke(app, ["new"])
+    assert result.exit_code == 0, result.output
+    _, kwargs = mock_client.assign.call_args
+    assert kwargs["timeout"] is None

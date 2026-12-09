@@ -196,3 +196,52 @@ def test_client_keep_alive_assignment_request_shape(client, mock_session):
     # (which carry their own gcloud quota project) trigger HTTP 400
     # CONSUMER_INVALID. Verified empirically 2026-04-30.
     assert headers["x-goog-user-project"] == "1014160490159"
+
+
+def _assign_responses():
+    get_resp = MagicMock()
+    get_resp.ok = True
+    get_resp.text = ")]}'\n" + json.dumps(
+        {"acc": "NONE", "nbh": "some_nbh", "token": "xsrf_token", "variant": "DEFAULT"}
+    )
+    post_resp = MagicMock()
+    post_resp.ok = True
+    post_resp.text = ")]}'\n" + json.dumps(
+        {
+            "accelerator": "NONE",
+            "endpoint": "new_endpoint",
+            "runtimeProxyInfo": {
+                "token": "proxy_token",
+                "tokenExpiresInSeconds": 3600,
+                "url": "http://backend",
+            },
+            "variant": 0,
+        }
+    )
+    return [get_resp, post_resp]
+
+
+def test_client_assign_passes_timeout_to_both_requests(client, mock_session):
+    """An explicit assign timeout reaches the GET and the POST of /tun/m/assign.
+
+    A TPU assignment can take longer than google-auth's AuthorizedSession
+    default of 120 s; the caller must be able to raise it.
+    """
+    mock_session.request.side_effect = _assign_responses()
+
+    client.assign(uuid.uuid4(), timeout=600.0)
+
+    assert mock_session.request.call_count == 2
+    for call in mock_session.request.call_args_list:
+        assert call.kwargs["timeout"] == 600.0
+
+
+def test_client_assign_without_timeout_keeps_session_default(client, mock_session):
+    """Without a timeout the request carries none, so AuthorizedSession's own
+    default (120 s) applies, as before."""
+    mock_session.request.side_effect = _assign_responses()
+
+    client.assign(uuid.uuid4())
+
+    for call in mock_session.request.call_args_list:
+        assert "timeout" not in call.kwargs
