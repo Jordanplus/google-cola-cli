@@ -1,5 +1,6 @@
 ---
 log:
+2026-12-09: Added `--assign-timeout SECONDS` to `colab run` (and `colab new`). The GET and the POST of `/tun/m/assign` went through google-auth's `AuthorizedSession` with no explicit timeout, so its default of 120 s (`google/auth/transport/requests.py` `_DEFAULT_TIMEOUT`) applied; on 2026-12-09 both `--tpu v5e1` and `--tpu v6e1` failed with `ReadTimeout ... (read timeout=120)` before any VM was assigned, and `--timeout` (code execution) did not help. `Client.assign(timeout=...)` now passes the value to both requests; `None` (the default) sends no timeout, so the old behavior is unchanged.
 2026-05-12: Initial design and implementation of `colab run <script.py> [args...]`. Combines `colab new` + `colab exec` + `colab stop` into a single fire-and-forget invocation so a Python file can use `#!/usr/bin/env -S colab run` as a shebang line and execute on a freshly-allocated Colab VM. Adds `--keep` (skip auto-stop), `--gpu` / `--tpu` (passthrough to session creation), `-s/--session` (name the ephemeral session), and propagates the script's exit status (non-zero on any uncaught exception in the kernel). The script's `sys.argv` is re-set inside the kernel to mirror native `python script.py arg1 arg2` semantics, and `__name__` is set to `"__main__"`.
 2026-05-12: Native CPython exit-code semantics for `sys.exit()` / `raise SystemExit(...)` from the script body. The Colab kernel reports a `SystemExit` as `output_type=='error'`, which under the previous logic would have (a) printed the IPython traceback (`An exception has occurred, use %tb...`) and (b) flagged the run as a failure regardless of the integer exit code. Now: `sys.exit()` / `sys.exit(0)` exit 0 silently; `sys.exit(N)` exits N; `sys.exit('msg')` exits 1 (matching CPython). The IPython "To exit: use 'exit', 'quit', or Ctrl-D." UserWarning is filtered via the prelude. Encoded after running `examples/gpu_hello.py` end-to-end and seeing the noisy `SystemExit: 0` traceback at the end of an otherwise-successful GPU run.
 2026-06-04: Bumped the default value of the `--timeout` flag from 10.0s to 30.0s so short-but-silent tasks aren't prematurely killed out of the box. Mirrors the same change for `colab exec`.
@@ -31,6 +32,7 @@ colab run [OPTIONS] SCRIPT [SCRIPT_ARGS]...
 | `--tpu` | str | None | Same set as `colab new --tpu` (v5e1, v6e1). |
 | `--keep` | bool | False | Do **not** stop the session after the script finishes. |
 | `--timeout` | float | 30.0 | Timeout in seconds for code execution to prevent hanging on silent tasks. |
+| `--assign-timeout` | float | None | HTTP timeout in seconds for allocating the VM (`/tun/m/assign`); `None` keeps the session default of 120 s. A TPU can need more, e.g. `--assign-timeout 600`. Separate from `--timeout`, which covers only code execution. |
 
 ### Shebang usage
 With `--keep` and `--gpu` baked into the shebang line, an entire one-file workload becomes:
@@ -83,6 +85,7 @@ If `--keep` is set, the session remains visible in `colab sessions` and `colab s
 7. **`test_run_missing_script_errors`** — `colab run` with no script path errors out (Typer-level).
 8. **`test_run_nonexistent_script_errors_before_assign`** — `colab run does-not-exist.py` MUST exit non-zero **without** calling `client.assign` so users don't burn a VM on a typo.
 9. **`test_run_unassign_called_on_exception_during_execute`** — If `runtime.execute_code` raises, unassign is still called (try/finally guarantee).
+10. **`test_run_assign_timeout_flag`** / **`test_run_assign_timeout_default_is_none`** — `colab run --assign-timeout 600 script.py` calls `client.assign(..., timeout=600.0)`; without the flag `timeout=None`.
 
 ### Integration test (`integration/repro_run_command/test.sh`)
 - Write a tiny script that prints its argv and exits 0.

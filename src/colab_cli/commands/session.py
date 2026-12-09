@@ -129,6 +129,17 @@ def new(
             ),
         ),
     ] = None,
+    assign_timeout: Annotated[
+        Optional[float],
+        typer.Option(
+            "--assign-timeout",
+            help=(
+                "HTTP timeout in seconds for allocating the VM (the assignment "
+                "request). Default: the HTTP session default, 120 s; a TPU can "
+                "take longer, e.g. --assign-timeout 600."
+            ),
+        ),
+    ] = None,
 ):
     """Create a new session"""
     from colab_cli.common import state
@@ -154,7 +165,10 @@ def new(
     typer.echo(f"[colab] Creating session '{name}'...")
     try:
         res = state.client.assign(
-            uuid.uuid4(), variant=variant, accelerator=accelerator
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            timeout=assign_timeout,
         )
     except ColabRequestError as e:
         # The Colab backend returns 400 when the caller is not entitled to the

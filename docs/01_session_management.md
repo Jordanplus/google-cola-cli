@@ -1,5 +1,6 @@
 ---
 log:
+2026-12-09: Added `--assign-timeout SECONDS` to `colab new` (and `colab run`). The GET and the POST of `/tun/m/assign` went through google-auth's `AuthorizedSession` with no explicit timeout, so its default of 120 s (`google/auth/transport/requests.py` `_DEFAULT_TIMEOUT`) applied; on 2026-12-09 both `--tpu v5e1` and `--tpu v6e1` failed with `ReadTimeout ... (read timeout=120)` before any VM was assigned, and `--timeout` (code execution) did not help. `Client.assign(timeout=...)` now passes the value to both requests; `None` (the default) sends no timeout, so the old behavior is unchanged.
 2026-06-10: Replaced the POSIX-only `fcntl.flock` file locking in `_LockedFileStore` with the cross-platform `filelock` library (reported broken on Windows). Reads use `ReadWriteLock.read_lock()` (shared) and writes use `write_lock()` (exclusive), preserving the original `LOCK_SH`/`LOCK_EX` semantics. The lock is constructed with `is_singleton=False` so two `StateStore` instances for the same path in one process don't collapse into a single reentrant lock (which would raise `RuntimeError` on multi-threaded write contention). Added shared-read, cross-process exclusion, and multi-thread/multi-process regression tests.
 ---
 
@@ -36,6 +37,7 @@ The CLI maps user flags to these backend parameters:
 - `colab new my-session` -> `variant=DEFAULT`, `accelerator=NONE`
 - `colab new my-session -gpu=L4` -> `variant=GPU`, `accelerator=L4`
 - `colab new my-session -tpu=v5e1` -> `variant=TPU`, `accelerator=V5E1`
+- `colab new my-session --tpu v6e1 --assign-timeout 600` -> as above, with an HTTP timeout of 600 s for the assignment requests (default: the session's own, 120 s)
 
 ## Approach
 
@@ -46,6 +48,7 @@ The CLI maps user flags to these backend parameters:
     - `nsa`: 1 (Standard flag observed in browser traces, typically for "next-gen session architecture").
     - `variant`: Selected from the list above.
     - `accelerator`: Selected from the list above.
+- **Timeout**: `--assign-timeout SECONDS` sets the HTTP timeout of the GET and the POST of `/tun/m/assign` (`Client.assign(timeout=...)`). Without it no timeout is sent and google-auth's `AuthorizedSession` default of 120 s applies; a TPU assignment can take longer (see the 2026-12-09 log entry).
 - **State Persistence**: The response contains a `token` and potentially a backend URL or identifier. We will store this in a local JSON file (default `~/.config/colab-cli/sessions.json`).
     - Format: `{ "session_name": { "token": "...", "backend_url": "...", "hardware": "..." } }`
 
@@ -106,6 +109,8 @@ TDD is mandatory for all session management features.
 - **Test Case**: Verify `colab new` correctly parses a `PostAssignmentResponse` and stores it in the local `StateStore`.
 - **Test Case**: Verify `colab stop` sends a `POST` request with the correct XSRF token to the unassign endpoint.
 - **Test Case**: Verify that the path provided via `-c` is correctly passed to the authentication flow.
+- **Test Case**: Verify `Client.assign(timeout=600)` passes `timeout=600` to both the GET and the POST, and that without a timeout neither request carries one (`tests/test_client.py`).
+- **Test Case**: Verify `colab new --assign-timeout 600` calls `assign(..., timeout=600.0)` and plain `colab new` calls it with `timeout=None` (`tests/test_cli.py`).
 - **Mocking**: Use `unittest.mock` to intercept `requests.Session.request` and return simulated XSSI-prefixed JSON payloads matching the HAR traces.
 
 ### 2. State Store Validation

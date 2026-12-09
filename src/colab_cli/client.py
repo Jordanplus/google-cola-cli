@@ -160,6 +160,12 @@ class TooManyAssignmentsError(Exception):
     pass
 
 
+def _timeout_kwargs(timeout: Optional[float]) -> Dict[str, float]:
+    """``{"timeout": timeout}`` for an explicit timeout, else nothing, so the
+    HTTP session keeps its own default."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 class Client:
     def __init__(self, env: ColabEnvironment, session, logger=None):
         self.colab_domain = env.domain
@@ -240,14 +246,28 @@ class Client:
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        timeout: Optional[float] = None,
     ) -> Union[PostAssignmentResponse, Assignment]:
-        assignment = self._get_assignment(notebook_hash, variant, accelerator)
+        """Get or create an assignment (a VM) for ``notebook_hash``.
+
+        ``timeout`` is the HTTP timeout in seconds of the GET and the POST of
+        ``/tun/m/assign``. ``None`` sends none, so the session's own default
+        applies (google-auth's ``AuthorizedSession``: 120 s), which a TPU
+        assignment can exceed.
+        """
+        assignment = self._get_assignment(
+            notebook_hash, variant, accelerator, timeout=timeout
+        )
         if isinstance(assignment, Assignment):
             return assignment
 
         try:
             res = self._post_assignment(
-                notebook_hash, assignment.token, variant, accelerator
+                notebook_hash,
+                assignment.token,
+                variant,
+                accelerator,
+                timeout=timeout,
             )
         except ColabRequestError as e:
             if get_status_code(e) == 412:
@@ -278,9 +298,14 @@ class Client:
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        timeout: Optional[float] = None,
     ) -> Union[GetAssignmentResponse, Assignment]:
         url = self._build_assign_url(notebook_hash, variant, accelerator)
-        return self._issue_request(url, schema=Union[GetAssignmentResponse, Assignment])
+        return self._issue_request(
+            url,
+            schema=Union[GetAssignmentResponse, Assignment],
+            **_timeout_kwargs(timeout),
+        )
 
     def _post_assignment(
         self,
@@ -288,11 +313,16 @@ class Client:
         xsrf_token: str,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        timeout: Optional[float] = None,
     ) -> PostAssignmentResponse:
         url = self._build_assign_url(notebook_hash, variant, accelerator)
         headers = {COLAB_XSRF_TOKEN_HEADER["key"]: xsrf_token}
         return self._issue_request(
-            url, method="POST", headers=headers, schema=PostAssignmentResponse
+            url,
+            method="POST",
+            headers=headers,
+            schema=PostAssignmentResponse,
+            **_timeout_kwargs(timeout),
         )
 
     def keep_alive_assignment(self, endpoint: str):
