@@ -1,6 +1,28 @@
 ---
 log:
+2026-12-09: Merged upstream `googlecolab/google-colab-cli` (up to v0.8.1+). `--assign-timeout` now goes through the shared `assign_runtime()` and applies to every request of the bounded allocation retries (the reconciling GET and each POST). It takes precedence over `COLAB_CLI_REQUEST_TIMEOUT` for the assignment requests; without either, the session default of 120 s applies. The `ReadTimeout` message now also suggests `--assign-timeout`.
 2026-12-09: Added `--assign-timeout SECONDS` to `colab new` (and `colab run`). The GET and the POST of `/tun/m/assign` went through google-auth's `AuthorizedSession` with no explicit timeout, so its default of 120 s (`google/auth/transport/requests.py` `_DEFAULT_TIMEOUT`) applied; on 2026-12-09 both `--tpu v5e1` and `--tpu v6e1` failed with `ReadTimeout ... (read timeout=120)` before any VM was assigned, and `--timeout` (code execution) did not help. `Client.assign(timeout=...)` now passes the value to both requests; `None` (the default) sends no timeout, so the old behavior is unchanged.
+2026-12-06: Inverted `HIGH_MEM_ONLY_ACCELERATORS` into the `HIGH_MEM_MACHINES` allowlist (`NONE`, `T4`, `A100`) so any other accelerator defaults to omitting `shape=hm`.
+2026-12-06: Added `G4` and `H100` to `HIGH_MEM_ONLY_ACCELERATORS` so `--high-mem` resolves to `Shape.STANDARD` (omitting `shape=hm`) and prints the ignored notice instead of triggering HTTP 400 from `/tun/m/assign`.
+2026-12-04: Changed global `--public-api/--no-public-api` CLI option in `cli.py` to `Optional[bool] = None` so `settings.json`'s `use_public_api` takes effect whenever the flag and `COLAB_CLI_PUBLIC_API` are omitted (instead of being overridden to `False`).
+2026-12-04: `colab stop` now rejects combining `-s/--session` with `--all` (printing an error to stderr and exiting with status 2 before syncing or unassigning sessions).
+2026-12-02: `colab stop -s <target>` now falls back to `list_assignments()` and matches by server endpoint when `<target>` is not found in local state, allowing orphaned (`[?]`) assignments to be stopped directly (discussion #309).
+2026-12-01: Extracted `assign_runtime` in `session.py` (shared by `colab new` and `colab run`) to translate exhausted `HTTP 502/503/504` and `ReadTimeout` allocation failures into actionable CLI messages (including the browser Colab Terms of Service acceptance hint for first-time/newly entitled accounts, `colab sessions`, and `COLAB_CLI_REQUEST_TIMEOUT`) with exit code 1 instead of raw tracebacks (#273).
+2026-11-23: `colab stop -s <name>` now exits 1 when the named session does not exist (or has already vanished from the backend), delegating missing-session handling to `State.get_session` (#251).
+2026-11-13: Documented `--auth {oauth2,adc}` (default `oauth2`) and required ADC `gcloud` scopes under Global Flags.
+2026-11-04: `--gpu` and `--tpu` now reject unknown values instead of silently selecting `A100` (GPU) or `v6e1` (TPU). `resolve_runtime_options()` uses the new `GPU_ACCELERATORS` / `TPU_ACCELERATORS` maps and raises a `typer.BadParameter` that names the flag and the supported list; `--help` is generated from the same maps so it cannot drift. Validation runs before any assignment request, in both `colab new` and `colab run`.
+2026-11-02: Added `_check_linux_keyring_locked` in `auth.py` to check if the active Linux `SecretService` keyring collection is locked via `secretstorage` before reading or writing OAuth tokens, logging and printing an immediate warning with the collection label, timeout, and `--auth=adc` hint while still attempting the keyring operation.
+2026-10-29: Removed the `colab console` subcommand; the long-lived connections that skip mid-session token refresh are now `repl` and `ssh`.
+2026-10-29: The debug log (`colab.log` and `--logtostderr`) masks access tokens, runtime proxy tokens, OAuth codes, client secrets, auth headers and cookies, including in percent-encoded URLs; `jupyter_kernel_client` logs at INFO so kernel stdin replies are not recorded.
+2026-10-29: `sessions.json`, `settings.json`, `colab.log` and session history files are created with mode 0600, and existing copies are tightened to 0600 the next time the CLI uses them (history files whenever the history logger starts).
+2026-10-22: Added global `--public-api/--no-public-api` toggle (`COLAB_CLI_PUBLIC_API`, `Settings.use_public_api`, default `False`), dual `Client.list_assignments()` dispatch (`/v1beta/runtimes` vs `/tun/m/assignments`), `Operation`/`Status` models, and cached auth capability hints on HTTP 401/403.
+2026-10-21: Stored OAuth2 credentials in the OS native keyring via the `keyring` library instead of `~/.config/colab-cli/token.json`, falling back to `_run_remote_flow` if keyring is inaccessible. Keyring failures are reported on stderr, and an existing `token.json` is migrated into the keyring and then deleted (or deleted outright if the keyring already has a token).
+2026-10-14: Added configurable HTTP request timeouts and bounded allocation retries. Uncertain allocation POSTs are reconciled by GET using the same notebook hash before resubmission.
+2026-09-25: Runtime proxy tokens are now refreshed before expiry. `SessionState` persists `token_expires_at`, and `State.get_session` re-fetches the token via `GET /tun/m/assignments` when it's within 5 minutes of expiring.
+2026-09-25: Removed the keep-alive background daemon and related client/CLI ping functions. VM liveness is automatically maintained by the Colab backend based on kernel activity.
+2026-08-10: Added `colab usage` for account-level compute-unit rate/balance via `GET /tun/m/ccu-info` on the session backend (same bearer token as `colab new`).
+2026-08-09: Added `--high-mem` to `colab new`, `colab run`, and `colab ssh` (auto-create). Assign requests now send `shape=hm` when high-RAM is requested; `colab sessions` and `colab status` display machine shape.
+2026-06-15: Switched the keep-alive daemon from the `colab.pa.googleapis.com` `RuntimeService/KeepAliveAssignment` RPC to a Tunnel Frontend HTTP ping (`GET /tun/m/<endpoint>/keep-alive/` with `X-Colab-Tunnel: Google`) on `colab.research.google.com`. The RPC required `serviceusage` consumer access to Colab's internal project `1014160490159`, which ordinary user accounts lack, so every external user hit HTTP 403 `USER_PROJECT_DENIED` and their CLI sessions were idle-pruned within minutes (issue #14). Reproduced live with a third-party account; verified the tunnel ping is accepted by the same bearer-token credential that already works for `assign`. A `ReadTimeout` on the ping is treated as success (TFE records activity before forwarding to the often-non-responding VM). Generalized the pre-flight remediation messaging away from the now-irrelevant `colaboratory`/`pa.googleapis.com` framing, and removed the dead grpc-web client-registry/API-key code.
 2026-06-10: Replaced the POSIX-only `fcntl.flock` file locking in `_LockedFileStore` with the cross-platform `filelock` library (reported broken on Windows). Reads use `ReadWriteLock.read_lock()` (shared) and writes use `write_lock()` (exclusive), preserving the original `LOCK_SH`/`LOCK_EX` semantics. The lock is constructed with `is_singleton=False` so two `StateStore` instances for the same path in one process don't collapse into a single reentrant lock (which would raise `RuntimeError` on multi-threaded write contention). Added shared-read, cross-process exclusion, and multi-thread/multi-process regression tests.
 ---
 
@@ -25,6 +47,7 @@ Defines the specific hardware model.
 - **GPU Accelerators**:
     - `T4`: NVIDIA T4 (standard free-tier GPU).
     - `L4`: NVIDIA L4 (cost-effective modern GPU).
+    - `G4`: NVIDIA G4 (entry-level datacenter GPU).
     - `A100`: NVIDIA A100 (high-performance GPU).
     - `H100`: NVIDIA H100 (latest-gen performance GPU).
 - **TPU Accelerators**:
@@ -32,14 +55,60 @@ Defines the specific hardware model.
     - `V5E1`: TPU v5e (1 core, optimized for inference/efficient training).
     - `V6E1`: TPU v6e (1 core, high performance).
 
-### 3. CLI Mapping
+### 3. Machine shape (`shape`)
+Defines the RAM profile for runtimes that support a choice (CPU, T4, A100, etc.).
+- `STANDARD` (default): omit the `shape` query param on assign.
+- `HIGH_RAM`: send `shape=hm` on assign (requires Colab Pro/Pro+ entitlement).
+
+Accelerators with only one shape (G4, L4, H100, v5e1, v6e1) ignore `--high-mem`.
+
+### 4. CLI Mapping
 The CLI maps user flags to these backend parameters:
 - `colab new my-session` -> `variant=DEFAULT`, `accelerator=NONE`
-- `colab new my-session -gpu=L4` -> `variant=GPU`, `accelerator=L4`
-- `colab new my-session -tpu=v5e1` -> `variant=TPU`, `accelerator=V5E1`
-- `colab new my-session --tpu v6e1 --assign-timeout 600` -> as above, with an HTTP timeout of 600 s for the assignment requests (default: the session's own, 120 s)
+- `colab new my-session --gpu=L4` -> `variant=GPU`, `accelerator=L4`
+- `colab new my-session --tpu=v5e1` -> `variant=TPU`, `accelerator=V5E1`
+- `colab new my-session --high-mem` -> adds `shape=hm` (when supported)
+- `colab new my-session --gpu A100 --high-mem` -> `variant=GPU`, `accelerator=A100`, `shape=hm`
+
+`--gpu` accepts `T4`, `L4`, `G4`, `H100`, and `A100`; `--tpu` accepts `v5e1`
+and `v6e1` (case-insensitive). Anything else is rejected with the supported
+list before a VM is requested. Unknown values used to fall back silently to
+`A100`/`v6e1`, which turned a typo in an automation script into a real,
+billable allocation.
+- `colab new my-session --tpu v6e1 --assign-timeout 600` -> as above, with an HTTP timeout of 600 s for each assignment request (default: `COLAB_CLI_REQUEST_TIMEOUT` if set, else the session's own 120 s)
 
 ## Approach
+
+### HTTP Timeout and Allocation Recovery
+
+`COLAB_CLI_REQUEST_TIMEOUT` sets the HTTP request timeout in seconds. If unset,
+the session's existing default applies (AuthorizedSession defaults to 120 seconds).
+An explicit `timeout=` passed by a caller takes precedence. This does not change
+kernel execution timeouts, Colab runtime lifetime, or benchmark job timeouts.
+
+Allocation POSTs retry `ReadTimeout` and HTTP 502/503/504 at most
+`COLAB_CLI_ASSIGN_RETRIES` times (default 3; 0 disables retries). Between attempts,
+the client waits `COLAB_CLI_RETRY_BACKOFF * 2**attempt` seconds (default 10, 20, 40).
+It then queries the same notebook hash: an existing allocation is returned directly;
+otherwise the refreshed XSRF token is used for the next POST. HTTP 412 still raises
+`TooManyAssignmentsError`; other errors are not retried. Failed initial/recovery
+GETs and exhausted POST retries propagate from `Client.assign()` to the caller.
+At the CLI layer (`assign_runtime`, shared by `colab new` and `colab run`),
+exhausted `502`/`503`/`504` responses and `ReadTimeout` errors are translated into
+actionable stderr diagnostics (including accepting Colab Terms of Service at
+`https://colab.research.google.com/`, checking `colab sessions`, and
+`COLAB_CLI_REQUEST_TIMEOUT`) and exit code `1` instead of raw tracebacks. There
+is no unlimited wait.
+
+```bash
+COLAB_CLI_REQUEST_TIMEOUT=300 COLAB_CLI_ASSIGN_RETRIES=3 COLAB_CLI_RETRY_BACKOFF=10 \
+  colab new --session kernel-benchmark-v6e --tpu v6e1
+```
+
+Regression tests cover timeout precedence, same-request recovery, refreshed
+tokens, retry limits, exponential backoff and permanent-error handling. A live
+allocation/recovery test is also required before declaring the behavior verified
+end to end; mocked timeouts alone do not establish backend compatibility.
 
 ### 1. New Session (`colab new`)
 - **API**: `GET https://colab.sandbox.google.com/tun/m/assign` (based on HAR).
@@ -48,13 +117,13 @@ The CLI maps user flags to these backend parameters:
     - `nsa`: 1 (Standard flag observed in browser traces, typically for "next-gen session architecture").
     - `variant`: Selected from the list above.
     - `accelerator`: Selected from the list above.
-- **Timeout**: `--assign-timeout SECONDS` sets the HTTP timeout of the GET and the POST of `/tun/m/assign` (`Client.assign(timeout=...)`). Without it no timeout is sent and google-auth's `AuthorizedSession` default of 120 s applies; a TPU assignment can take longer (see the 2026-12-09 log entry).
-- **State Persistence**: The response contains a `token` and potentially a backend URL or identifier. We will store this in a local JSON file (default `~/.config/colab-cli/sessions.json`).
+- **Timeout**: `--assign-timeout SECONDS` sets the HTTP timeout of the GET and the POST of `/tun/m/assign` (`Client.assign(timeout=...)`). It takes precedence over `COLAB_CLI_REQUEST_TIMEOUT` and covers each request of the allocation retries. Without either, no timeout is sent and google-auth's `AuthorizedSession` default of 120 s applies; a TPU assignment can take longer (see the 2026-12-09 log entry).
+- **State Persistence**: The response contains a `token` and potentially a backend URL or identifier. We will store this in a local JSON file (default `~/.config/colab-cli/sessions.json`), readable only by its owner (mode 0600).
     - Format: `{ "session_name": { "token": "...", "backend_url": "...", "hardware": "..." } }`
 
 ### 2. Session Status (`colab status`)
-- **API**: `/api/sessions` or querying the kernel for resource usage via a special "status" message.
-- **Metric Collection**: Execute a small snippet on the VM to get memory/CPU usage if the backend API doesn't provide it directly.
+- **Session lines**: Local metadata per tracked session — hardware, shape, variant, IDLE/BUSY (from CLI bookkeeping), and optional last-execution detail. Syncs with `GET /tun/m/assignments` to prune stale entries.
+- **Future**: Real-time VM resource usage (CPU/RAM/GPU) via a kernel diagnostic snippet is still TODO. For account-level compute-unit balance and usage rate, use `colab usage`.
 
 ### 3. Stop Session (`colab stop`)
 - **API**: `POST https://colab.sandbox.google.com/tun/m/unassign/<endpoint>` (based on `tpu-v5e1-unassign.har`).
@@ -65,39 +134,36 @@ The CLI maps user flags to these backend parameters:
     - `authuser`: 0.
     - `<endpoint>`: The unique session identifier returned during assignment (e.g., `tpu-v5e1-s-kkb-...`).
 - **Cleanup**: Remove the session from the local state file upon successful 204 response.
+- **Endpoint fallback**: If `-s <target>` does not match a local session name, `colab stop` queries `list_assignments()` and matches by server endpoint ID (as shown in `colab sessions`), unassigning the matching runtime and removing any local entry referencing that endpoint.
+- **Missing sessions**: Stopping a specific session (`colab stop` or `colab stop -s <name>`) exits with code 1 if no matching local session or server endpoint exists. `colab stop --all` exits 0 when no sessions are active. Combining `-s/--session` with `--all` exits with code 2 (stderr) without modifying any sessions.
 
 ### 4. Session Listing (`colab sessions`)
 - **API**: `GET https://colab.research.google.com/tun/m/assignments` (based on `colab-agent` implementation).
 - **Function**: Lists all active VM assignments for the user. This is useful for synchronizing local state with actual backend sessions.
 
-### 5. Keep-Alive Protocol
-To prevent Colab VMs from being deleted due to idle timeouts (standard is ~90 minutes), the CLI implements a background keep-alive mechanism.
-- **Daemon Process**: Since the CLI is a fire-and-forget tool, `colab new` spawns a detached background process running a hidden `keep-alive` command.
-- **RPC**: Every 60 seconds, the daemon calls `google.internal.colab.v1.RuntimeService/KeepAliveAssignment` at `colab.pa.googleapis.com`. The wire format is grpc-web JSON: `Content-Type: application/json+protobuf`, body `["<endpoint>"]` (positional protojson), `X-Goog-Api-Client: grpc-web/0.1`, `x-user-agent: grpc-web-javascript/0.1`. **Both** the `colaboratory` OAuth scope (see `04_automation_and_utility.md`) and the `grpc-web` substring in `X-Goog-Api-Client` are server-enforced; missing either yields a descriptive 403/400 response.
-- **Pre-flight (`colab new`, OAuth2/ADC only)**: Immediately after a successful `assign`, the CLI invokes `keep_alive_assignment` once synchronously. If the response is 403 with a `SCOPE_NOT_PERMITTED` body, it unassigns the new VM (to avoid leaking a billable assignment) and prints a per-provider remediation message before exiting non-zero. Other errors are tolerated — the daemon will retry and surface them via the structured event log.
-- **Structured logging**: The daemon emits `keep_alive_started` (with `pid`, `endpoint`), one `keep_alive_error` per failed iteration (with `status_code`, `error_type`, truncated `error`, `response_body`, `iteration`, `consecutive_4xx`), and `keep_alive_stopped` (with `reason`, `iterations`, `duration_seconds`, optional `last_error`, optional `expected_endpoint`/`actual_endpoint`). All three are rendered specially by `colab log` so users get diagnostic context without parsing JSONL by hand.
-- **Termination**:
-    - **Explicit**: `colab stop` terminates the daemon using its stored PID.
-    - **Implicit**: If a session is pruned (e.g., during `sync_sessions`), its daemon is also terminated.
-    - **Safety Fallback**: The daemon automatically terminates after 24 hours to prevent permanent zombie processes.
-    - **State Check**: The daemon periodically verifies that its session still exists in the local state store; if missing, it exits.
-    - **Repeated 4xx**: After two consecutive 4xx responses, the daemon exits with `reason=consecutive_4xx_errors`. The pre-flight in `colab new` now catches the most common cause (missing `colaboratory` scope) before it reaches this branch.
+### 5. Session Liveness
+VM liveness is automatically maintained by the Colab backend based on active kernel executions and interactions. The CLI runs no keep-alive daemon. A session persists until explicitly terminated via `colab stop` or until the backend reclaims it due to inactivity.
+
+### 6. Runtime Proxy Token Refresh
+The runtime proxy token (`runtimeProxyInfo.token`) authenticates every request to the VM and expires after `tokenExpiresInSeconds` (1 hour). `SessionState.token_expires_at` stores the absolute expiry, computed when the token is received. Commands that talk to the VM load their session through `State.get_session(name)`, which, when the token is missing an expiry or is within 5 minutes of it, calls `GET /tun/m/assignments`, takes the fresh token/URL for the matching endpoint, and persists it. If the endpoint is no longer assigned, the session is pruned. `sync_sessions` also writes back the fresh tokens it already fetches. Long-lived connections (`repl`, `ssh`) only present the token on initial connect and aren't refreshed mid-session.
 
 ## TODO / Future Work
 - **Backend Sync**: Implement a way to reconcile the local `sessions.json` with the output of `colab sessions`.
-- **Resource Usage**: Add real-time resource usage (CPU/RAM/GPU) to the `status` output by executing a diagnostic snippet on the VM.
+- **VM Resource Usage**: Add real-time resource usage (CPU/RAM/GPU) to the `status` output by executing a diagnostic snippet on the VM (distinct from account-level CU info, which is available via `colab usage`).
 
 ## Implementation Details
-- **Authentication**: Uses `google-auth-oauthlib` to perform a local server OAuth flow.
+- **Authentication**: Uses `google-auth-oauthlib` (`InstalledAppFlow` remote copy-paste flow, default `--auth oauth2`) or Application Default Credentials (`--auth adc`).
 - **Global Flags**:
+    - `--auth`: Authentication strategy (`oauth2` or `adc`, default: `oauth2`). User ADC credentials require `gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`.
     - `-c`, `--client-oauth-config`: Path to the client secrets JSON file (default: `~/.colab-cli-oauth-config.json`).
     - `--config`: Path to the session state JSON file (default: `~/.config/colab-cli/sessions.json`).
-- **Token Storage**: Credentials are persisted to `~/.config/colab-cli/token.json` after the initial flow.
+    - `--public-api/--no-public-api`: Select the Colab Public API (`colaboratory.googleapis.com`) vs. the legacy tunnel API (`COLAB_CLI_PUBLIC_API` env var; defaults to `None` so `~/.config/colab-cli/settings.json`'s `use_public_api` applies when unset, which itself defaults to `False`).
+- **Token Storage**: Credentials are persisted to the OS native keyring via the `keyring` library (`service_name="google-colab-cli"`, `username="oauth_token"`) after the initial flow. If the keyring is inaccessible or locked, `_run_remote_flow` is invoked for the current run and a warning is printed to stderr. A legacy `~/.config/colab-cli/token.json` is migrated into the keyring on first use and deleted after a successful keyring write, or immediately if the keyring already holds a token.
 - Use `requests` for robust HTTP interactions and `pydantic` for schema validation.
 - Handle authentication headers (likely `Authorization: Bearer <token>` or cookies).
 
 ### State Persistence & File Locking
-- **Stores**: `StateStore` (`sessions.json`) and `SettingsStore` (`settings.json`) both derive from `_LockedFileStore`, which guards concurrent access across independent `colab` invocations and the detached keep-alive daemon.
+- **Stores**: `StateStore` (`sessions.json`) and `SettingsStore` (`settings.json`) both derive from `_LockedFileStore`, which guards concurrent access across independent `colab` invocations.
 - **Cross-platform locking**: Locking uses the [`filelock`](https://pypi.org/project/filelock/) library rather than `fcntl.flock`. `fcntl` is POSIX-only and is unavailable on Windows, so the original implementation crashed on import there. `filelock` provides the same advisory cross-process locking on Linux, macOS, and Windows.
 - **Shared vs. exclusive**: Each store owns a `filelock.ReadWriteLock` bound to a sidecar file (`<path>.lock`). Reads acquire `read_lock()` (shared — multiple concurrent readers allowed) and writes acquire `write_lock()` (exclusive). This preserves the `LOCK_SH`/`LOCK_EX` distinction of the previous `fcntl` implementation.
 - **`is_singleton=False`**: The `ReadWriteLock` is created with `is_singleton=False`. With `filelock`'s default (`True`), two `ReadWriteLock` objects for the same path *within a single process* are deduplicated into one reentrant lock; its reentrancy guard then raises `RuntimeError` when two threads each construct their own `StateStore` and contend for the write lock. Disabling the singleton registry makes each store's lock independent so they serialize via the underlying file lock instead.
@@ -108,6 +174,9 @@ TDD is mandatory for all session management features.
 ### 1. Mock Assignment API
 - **Test Case**: Verify `colab new` correctly parses a `PostAssignmentResponse` and stores it in the local `StateStore`.
 - **Test Case**: Verify `colab stop` sends a `POST` request with the correct XSRF token to the unassign endpoint.
+- **Test Case**: Verify `colab stop -s <endpoint>` unassigns an orphaned server-side assignment matched via `list_assignments()` (and removes any local record pointing to that endpoint).
+- **Test Case**: Verify `colab stop -s <missing>` prints a not-found error and exits with status 1 without calling unassign.
+- **Test Case**: Verify `colab stop -s <name> --all` prints an error to stderr and exits with status 2 without syncing or unassigning sessions.
 - **Test Case**: Verify that the path provided via `-c` is correctly passed to the authentication flow.
 - **Test Case**: Verify `Client.assign(timeout=600)` passes `timeout=600` to both the GET and the POST, and that without a timeout neither request carries one (`tests/test_client.py`).
 - **Test Case**: Verify `colab new --assign-timeout 600` calls `assign(..., timeout=600.0)` and plain `colab new` calls it with `timeout=None` (`tests/test_cli.py`).

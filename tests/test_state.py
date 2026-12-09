@@ -17,11 +17,17 @@ import os
 import pytest
 import tempfile
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 
 import filelock
 
-from colab_cli.state import StateStore, SessionState, SettingsStore, Settings
+from colab_cli.state import (
+    SessionState,
+    Settings,
+    SettingsStore,
+    StateStore,
+    UpdateNotice,
+)
 
 
 @pytest.fixture
@@ -89,6 +95,25 @@ def test_state_store_invalid_json(temp_config):
     assert store.list() == {}
 
 
+def test_state_store_loads_session_without_token_expiry(temp_config):
+    with open(temp_config, "w") as f:
+        f.write('{"s": {"name": "s", "token": "t", "url": "u", "endpoint": "e"}}')
+
+    assert StateStore(temp_config).get("s").token_expires_at is None
+
+
+def test_state_store_round_trips_token_expiry(temp_config):
+    expires_at = datetime.now(timezone.utc)
+    store = StateStore(temp_config)
+    store.add(
+        SessionState(
+            name="s", token="t", url="u", endpoint="e", token_expires_at=expires_at
+        )
+    )
+
+    assert store.get("s").token_expires_at == expires_at
+
+
 def test_state_store_concurrency(temp_config):
     def add_sessions(start, count, path):
         store = StateStore(path)
@@ -115,16 +140,39 @@ def test_settings_store_defaults(temp_config):
     settings = store.load()
     assert settings.enable_update_check is True
     assert settings.last_check is None
+    assert (
+        settings.notices_url
+        == "https://raw.githubusercontent.com/googlecolab/google-colab-cli/refs/tags/notices/notices.json"
+    )
+    assert settings.update_notices == []
+    assert settings.use_public_api is False
+    assert settings.public_api_supported is None
+    assert settings.tunnel_api_supported is None
 
 
 def test_settings_store_save_load(temp_config):
     store = SettingsStore(temp_config)
-    settings = Settings(enable_update_check=False, last_check=datetime(2026, 1, 1))
+    settings = Settings(
+        enable_update_check=False,
+        last_check=datetime(2026, 1, 1),
+        notices_url="https://example.com/notices.json",
+        update_notices=[UpdateNotice(affects="<1.0.0", message="Upgrade soon")],
+        use_public_api=True,
+        public_api_supported=True,
+        tunnel_api_supported=False,
+    )
     store.save(settings)
 
     loaded = SettingsStore(temp_config).load()
     assert loaded.enable_update_check is False
     assert loaded.last_check == datetime(2026, 1, 1)
+    assert loaded.notices_url == "https://example.com/notices.json"
+    assert loaded.update_notices == [
+        UpdateNotice(affects="<1.0.0", message="Upgrade soon")
+    ]
+    assert loaded.use_public_api is True
+    assert loaded.public_api_supported is True
+    assert loaded.tunnel_api_supported is False
 
 
 # --- Cross-platform locking (filelock ReadWriteLock) behavior ---------------

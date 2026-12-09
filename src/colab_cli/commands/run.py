@@ -31,6 +31,7 @@ See docs/05_run_command.md for the full design.
 """
 
 import datetime
+import logging
 import os
 import uuid
 from typing import List, Optional
@@ -39,48 +40,37 @@ import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import (
-    Accelerator,
-    ColabRequestError,
+    HIGH_MEM_MACHINES,
     PostAssignmentResponse,
-    Variant,
+)
+from colab_cli.commands.execution import (
+    _build_env_prelude,
+    _exit_code_from_outputs,
+    _make_script_output_hook,
+    _parse_env_vars,
 )
 from colab_cli.commands.session import (
-    _is_scope_error,
-    _scope_remediation_message,
-    spawn_keep_alive,
+    GPU_ACCELERATORS,
+    TPU_ACCELERATORS,
+    assign_runtime,
+    resolve_runtime_options,
 )
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState
-from colab_cli.utils import get_status_code, is_terminal_error
+from colab_cli.utils import is_terminal_error
+
+logger = logging.getLogger(__name__)
 
 
-# TODO(sethtroisi): dedupe this logic with similar in session.py
-def _resolve_accelerator(gpu: Optional[str], tpu: Optional[str]):
-    """Mirror the mapping logic in `commands.session.new`. Centralised so the
-    two commands stay in lock-step on supported accelerator names.
-    """
-    if tpu:
-        variant = Variant.TPU
-        accelerator = Accelerator.V5E1 if tpu.lower() == "v5e1" else Accelerator.V6E1
-        return variant, accelerator
-    if gpu:
-        mapping = {
-            "a100": Accelerator.A100,
-            "h100": Accelerator.H100,
-            "l4": Accelerator.L4,
-            "t4": Accelerator.T4,
-            "g4": Accelerator.G4,
-        }
-        return Variant.GPU, mapping.get(gpu.lower(), Accelerator.A100)
-    return Variant.DEFAULT, Accelerator.NONE
-
-
-def _build_script_payload(script_path: str, script_args: List[str]) -> str:
+def _build_script_payload(
+    script_path: str, script_args: List[str], env_vars: Optional[dict[str, str]] = None
+) -> str:
     """Wrap the script body so it executes with native-`python`-like semantics.
 
     Specifically:
       - `sys.argv = [<basename>, *script_args]` so `argparse` etc. work.
       - `__name__ = '__main__'` so `if __name__ == "__main__":` guards fire.
+      - Requested `--env KEY=VALUE` pairs are written into `os.environ`.
       - Suppress the IPython UserWarning "To exit: use 'exit', 'quit', or
         Ctrl-D." which fires whenever the script calls `sys.exit(...)`. This
         warning is meaningful in an interactive REPL, but for `colab run` it
@@ -102,8 +92,40 @@ def _build_script_payload(script_path: str, script_args: List[str]) -> str:
         f"sys.argv = {argv_literal}\n"
         "__name__ = '__main__'\n"
         "warnings.filterwarnings('ignore', message=\"To exit: use\")\n"
+        + _build_env_prelude(env_vars or {})
         + _strip_shebang(body)
     )
+
+
+def _extract_env_args_from_script_args(
+    script_args: List[str],
+) -> tuple[List[str], List[str]]:
+    """Pull colab's --env options out of variadic script args.
+
+    `colab run` intentionally forwards unknown options after the script path to
+    the user's script. Since `--env` is now a colab option, support both
+    `colab run --env KEY=VALUE script.py` (Typer parses this) and
+    `colab run script.py --env KEY=VALUE` (this helper parses it).
+    """
+    forwarded_args = []
+    env = []
+    i = 0
+    while i < len(script_args):
+        arg = script_args[i]
+        if arg == "--env":
+            if i + 1 >= len(script_args):
+                env.append("")
+                i += 1
+            else:
+                env.append(script_args[i + 1])
+                i += 2
+        elif arg.startswith("--env="):
+            env.append(arg.split("=", 1)[1])
+            i += 1
+        else:
+            forwarded_args.append(arg)
+            i += 1
+    return forwarded_args, env
 
 
 def _strip_shebang(body: str) -> str:
@@ -115,71 +137,6 @@ def _strip_shebang(body: str) -> str:
         nl = body.find("\n")
         return body[nl + 1 :] if nl != -1 else ""
     return body
-
-
-def _is_systemexit(out) -> bool:
-    """True iff this output is a `raise SystemExit(...)` (a.k.a. `sys.exit`)."""
-    return out.get("output_type") == "error" and out.get("ename") == "SystemExit"
-
-
-def _systemexit_code(out) -> int:
-    """Map a SystemExit kernel output back to a CPython-style integer exit code.
-
-    CPython conventions (mirrored):
-      - `sys.exit()` / `sys.exit(None)` / `sys.exit(0)` -> 0
-      - `sys.exit(<int>)`                                -> <int>
-      - `sys.exit('msg')` (any non-int)                  -> 1
-    """
-    evalue = (out.get("evalue") or "").strip()
-    if evalue in ("", "None", "0"):
-        return 0
-    try:
-        return int(evalue)
-    except ValueError:
-        return 1
-
-
-def _exit_code_from_outputs(outputs) -> int:
-    """Derive the CLI's exit code from the kernel's outputs for a single cell.
-
-    A `SystemExit` is treated like CPython would treat the same call from a
-    plain `python script.py` invocation. Any *other* error (uncaught
-    exception, NameError, etc.) is exit 1.
-    """
-    code = 0
-    for o in outputs:
-        if o.get("output_type") != "error":
-            continue
-        if _is_systemexit(o):
-            ec = _systemexit_code(o)
-            # Last SystemExit wins, matching the runtime — and any non-zero
-            # eclipses any prior zero.
-            code = ec if ec != 0 else code
-        else:
-            return 1
-    return code
-
-
-def _make_run_output_hook(output_image=None):
-    """Build an `output_hook` for `runtime.execute_code` that:
-      - Routes normal output to `display_output` (stream/image/error).
-      - Suppresses the `SystemExit` traceback so `sys.exit(0)` is silent (it
-        wouldn't print anything under `python script.py` either) and
-        `sys.exit(N)` doesn't dump a noisy IPython-styled traceback when the
-        intent is "shell exit code N".
-
-    The kernel still RETURNS the SystemExit output to us (so we can derive the
-    exit code in `_exit_code_from_outputs`); we just don't render it.
-    """
-    # Imported here to avoid a circular import via execution.py at module load.
-    from colab_cli.commands.execution import display_output
-
-    def hook(out):
-        if _is_systemexit(out):
-            return
-        display_output(out, output_image)
-
-    return hook
 
 
 def run_command(
@@ -212,17 +169,34 @@ def run_command(
     ] = None,
     tpu: Annotated[
         Optional[str],
-        typer.Option(help="TPU accelerator variant. Supported: v5e1, v6e1."),
+        typer.Option(
+            help=(
+                "TPU accelerator variant. Supported: "
+                f"{', '.join(name.upper() for name in TPU_ACCELERATORS)}."
+            )
+        ),
     ] = None,
     gpu: Annotated[
         Optional[str],
         typer.Option(
             help=(
-                "GPU accelerator variant. Supported: T4, L4, G4, H100, A100. "
+                "GPU accelerator variant. Supported: "
+                f"{', '.join(name.upper() for name in GPU_ACCELERATORS)}. "
                 "If omitted (along with --tpu), a CPU runtime is created."
             ),
         ),
     ] = None,
+    high_mem: Annotated[
+        bool,
+        typer.Option(
+            "--high-mem",
+            help=(
+                "Request a high-RAM machine shape. Requires Colab Pro or Pro+ "
+                "entitlement. Ignored for single-shape accelerators "
+                "(G4, L4, H100, v5e1, v6e1)."
+            ),
+        ),
+    ] = False,
     keep: Annotated[
         bool,
         typer.Option(
@@ -235,16 +209,30 @@ def run_command(
     ] = False,
     timeout: Annotated[
         Optional[float],
-        typer.Option("--timeout", help="Timeout in seconds for code execution"),
+        typer.Option(
+            "--timeout",
+            help="Seconds to wait without output before failing (0 for no limit)",
+        ),
     ] = 30.0,
     assign_timeout: Annotated[
         Optional[float],
         typer.Option(
             "--assign-timeout",
             help=(
-                "HTTP timeout in seconds for allocating the VM (the assignment "
-                "request). Default: the HTTP session default, 120 s; a TPU can "
-                "take longer, e.g. --assign-timeout 600."
+                "HTTP timeout in seconds for each request that allocates the VM "
+                "(the assignment requests). Default: COLAB_CLI_REQUEST_TIMEOUT "
+                "if set, else the HTTP session default, 120 s; a TPU can take "
+                "longer, e.g. --assign-timeout 600."
+            ),
+        ),
+    ] = None,
+    env: Annotated[
+        Optional[List[str]],
+        typer.Option(
+            "--env",
+            help=(
+                "Set an environment variable in the remote kernel as KEY=VALUE. "
+                "Repeat for multiple variables."
             ),
         ),
     ] = None,
@@ -261,6 +249,8 @@ def run_command(
     from colab_cli.common import state
 
     script_args = script_args or []
+    script_args, inline_env = _extract_env_args_from_script_args(script_args)
+    env_vars = _parse_env_vars([*(env or []), *inline_env])
 
     # AGENTS.md item 10: validate locally BEFORE allocating a VM. A typo'd
     # script path should not cost the user real compute.
@@ -269,28 +259,23 @@ def run_command(
         raise typer.Exit(2)
 
     name = session or f"run-{uuid.uuid4().hex[:6]}"
-    variant, accelerator = _resolve_accelerator(gpu, tpu)
+    variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
+
+    if high_mem and accelerator not in HIGH_MEM_MACHINES:
+        typer.echo(
+            "[colab] --high-mem ignored: this accelerator only offers one "
+            "machine shape.",
+            err=True,
+        )
 
     typer.echo(f"[colab] Creating session '{name}'...", err=True)
-    try:
-        res = state.client.assign(
-            uuid.uuid4(),
-            variant=variant,
-            accelerator=accelerator,
-            timeout=assign_timeout,
-        )
-    except ColabRequestError as e:
-        # Mirror `colab new`'s friendly accelerator-quota message.
-        if get_status_code(e) == 400 and accelerator != Accelerator.NONE:
-            typer.echo(
-                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
-                "You may not have quota or entitlement for this accelerator on "
-                "your account. Try a different one (e.g. --gpu T4) or omit "
-                "--gpu/--tpu for a CPU runtime.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        raise
+    res = assign_runtime(
+        state.client,
+        variant=variant,
+        accelerator=accelerator,
+        shape=shape,
+        timeout=assign_timeout,
+    )
 
     if isinstance(res, PostAssignmentResponse):
         token = res.runtime_proxy_info.token
@@ -310,39 +295,16 @@ def run_command(
         token=token,
         url=url,
         endpoint=endpoint,
+        token_expires_at=(
+            res.runtime_proxy_info.expires_at()
+            if hasattr(res, "runtime_proxy_info")
+            else None
+        ),
         variant=variant.value,
         accelerator=accelerator.value,
+        machine_shape=shape.name,
     )
 
-    # Pre-flight keep-alive: same scope-detection dance as `colab new` so a
-    # missing OAuth scope doesn't leak a billable assignment.
-    try:
-        state.client.keep_alive_assignment(endpoint)
-    except ColabRequestError as e:
-        if get_status_code(e) == 403 and _is_scope_error(e):
-            typer.echo(
-                "[colab] Keep-alive pre-flight failed: your OAuth "
-                "credentials are missing the 'colaboratory' scope, which "
-                "is required by the Colab RuntimeService.\n",
-                err=True,
-            )
-            typer.echo(_scope_remediation_message(state.auth_provider), err=True)
-            try:
-                state.client.unassign(endpoint)
-            except Exception:
-                pass
-            raise typer.Exit(code=1)
-        # Other failures: don't block — the daemon will retry.
-
-    # AGENTS.md item 17: persist BEFORE spawning the daemon so the daemon's
-    # initial state.store.get(name) doesn't race the parent.
-    state.store.add(s)
-    s.keep_alive_pid = spawn_keep_alive(
-        endpoint,
-        name,
-        auth_provider=state.auth_provider,
-        config_path=state.config_path,
-    )
     state.store.add(s)
     state.history.log_event(
         name,
@@ -351,6 +313,7 @@ def run_command(
             "endpoint": endpoint,
             "variant": variant.value,
             "accelerator": accelerator.value,
+            "machine_shape": s.machine_shape,
             "via": "run",
         },
     )
@@ -394,7 +357,7 @@ def run_command(
                 raise typer.Exit(1)
             raise
 
-        payload = _build_script_payload(script, script_args)
+        payload = _build_script_payload(script, script_args, env_vars)
         s.running = f"run({os.path.basename(script)})"
         s.last_execution = (
             script,
@@ -405,7 +368,7 @@ def run_command(
 
         try:
             outputs = runtime.execute_code(
-                payload, output_hook=_make_run_output_hook(), timeout=timeout
+                payload, output_hook=_make_script_output_hook(), timeout=timeout
             )
         except Exception:
             # Genuine transport-level failure. Cleanup still happens via the
@@ -439,32 +402,35 @@ def run_command(
 
 
 def _teardown(name: str, s: SessionState, *, reason: str) -> None:
-    """Best-effort full session teardown: kill the keep-alive daemon, ask the
-    remote kernel to shut down, unassign the VM, and remove local state.
+    """Best-effort full session teardown: ask the remote kernel to shut down,
+    unassign the VM, and remove local state.
 
-    Mirrors `commands.session.stop` but with a richer history event reason and
-    swallowing all errors (we don't want a teardown failure to mask the user's
-    exit code).
+    Errors are logged rather than raised so a teardown failure never masks the
+    script's exit code. Local state is only removed after `unassign` succeeds
+    so the session remains addressable via `colab stop`.
     """
-    from colab_cli.common import kill_process, state
+    from colab_cli.common import state
 
     typer.echo(f"[colab] Stopping session '{name}'...", err=True)
-    if s.keep_alive_pid:
-        try:
-            kill_process(s.keep_alive_pid)
-        except Exception:
-            pass
-
     try:
-        rt = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
-        rt.stop(shutdown_kernel=True)
+        # The script may have outlived the proxy token.
+        fresh = state.get_session(name, ignore_missing_session=True)
+        if fresh:
+            rt = ColabRuntime(fresh.url, fresh.token, kernel_id=fresh.kernel_id)
+            rt.stop(shutdown_kernel=True)
     except Exception:
         pass
 
     try:
         state.client.unassign(s.endpoint)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("Failed to unassign session '%s' (%s): %s", name, s.endpoint, e)
+        typer.echo(
+            f"[colab] Failed to stop session '{name}' ({e}). "
+            f"Run `colab stop -s {name}` to retry.",
+            err=True,
+        )
+        return
 
     try:
         state.store.remove(name)

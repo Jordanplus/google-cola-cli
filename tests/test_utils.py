@@ -15,7 +15,16 @@
 import base64
 from unittest.mock import MagicMock, patch
 
-from colab_cli.utils import handle_image, print_kitty
+import pytest
+from rich.markdown import Markdown
+from rich.text import Text
+
+from colab_cli.utils import (
+    handle_image,
+    open_url_in_browser,
+    print_kitty,
+    render_display_data,
+)
 
 
 @patch("colab_cli.utils.sys.stdout.isatty", return_value=True)
@@ -56,3 +65,45 @@ def test_handle_image(mock_print_kitty, mock_tempfile, capsys):
 
     captured = capsys.readouterr()
     assert "/tmp/fake.png" in captured.out
+
+
+@pytest.mark.parametrize(
+    "data, expected_markup",
+    [
+        ({"text/markdown": "**md**"}, "**md**"),
+        ({"text/html": "<b>hi</b>"}, "**hi**\n\n"),
+        ({"text/markdown": "**md**", "text/html": "<b>hi</b>"}, "**md**"),
+        ({"text/html": "<b>hi</b>", "text/plain": "plain"}, "**hi**\n\n"),
+    ],
+)
+def test_render_display_data_markdown(data, expected_markup):
+    result = render_display_data(data)
+    assert isinstance(result, Markdown)
+    assert result.markup == expected_markup
+
+
+def test_render_display_data_plain():
+    result = render_display_data({"text/plain": "plain"})
+    assert isinstance(result, Text)
+    assert result.plain == "plain"
+
+
+def test_render_display_data_none():
+    assert render_display_data({"image/png": "..."}) is None
+
+
+@patch("colab_cli.utils.webbrowser.open", return_value=True)
+def test_open_url_in_browser_reports_success(mock_open):
+    assert open_url_in_browser("https://example.com/auth") is True
+    mock_open.assert_called_once_with("https://example.com/auth")
+
+
+@patch("colab_cli.utils.webbrowser.open", return_value=False)
+def test_open_url_in_browser_headless_returns_false(mock_open):
+    """No browser opener (SSH, containers, CI) must not raise."""
+    assert open_url_in_browser("https://example.com/auth") is False
+
+
+@patch("colab_cli.utils.webbrowser.open", side_effect=OSError("no opener"))
+def test_open_url_in_browser_swallows_opener_errors(mock_open):
+    assert open_url_in_browser("https://example.com/auth") is False

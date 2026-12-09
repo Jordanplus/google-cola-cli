@@ -23,7 +23,16 @@ from typing_extensions import Annotated
 from colab_cli import auto_update
 from colab_cli.auth import AuthProvider
 from colab_cli.common import state, setup_logging
-from colab_cli.commands import session, execution, files, automation, run, utility
+from colab_cli.commands import (
+    session,
+    execution,
+    files,
+    automation,
+    run,
+    ssh,
+    utility,
+    usage,
+)
 
 
 class AlphabeticalGroup(TyperGroup):
@@ -76,6 +85,14 @@ def callback(
             case_sensitive=False,
         ),
     ] = AuthProvider.OAUTH2,
+    public_api: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--public-api/--no-public-api",
+            envvar="COLAB_CLI_PUBLIC_API",
+            help="Use the Colab Public API (colaboratory.googleapis.com) instead of the legacy tunnel API.",
+        ),
+    ] = None,
 ):
     """
     Colab CLI global configuration.
@@ -84,6 +101,7 @@ def callback(
     state.config_path = config
     state.logtostderr = logtostderr
     state.auth_provider = auth
+    state.use_public_api = public_api
     setup_logging(logtostderr)
 
     # Daily fetch + cached banner on every invocation.
@@ -97,20 +115,26 @@ def callback(
     #     pipelines.
     #   - `whoami`: developer-only debugging tool; banner would obscure the
     #     auth/scope info the user invoked it to see.
+    #   - `ssh` when stdout is not a terminal: piped `-- CMD` output and the
+    #     ProxyCommand's ssh byte stream must stay byte-exact.
     _AUTO_UPDATE_SUPPRESSED = {
         "update",
         "version",
         "log",
+        "logout",
         "pay",
         "help",
         "url",
         "whoami",
+        "test-public-api",
         "readme",
         "README",
         "skill",
         "SKILL",
     }
-    if ctx.invoked_subcommand not in _AUTO_UPDATE_SUPPRESSED:
+    subcommand = ctx.invoked_subcommand
+    piped_ssh = subcommand == "ssh" and not execution.is_stdout_tty()
+    if subcommand not in _AUTO_UPDATE_SUPPRESSED and not piped_ssh:
         auto_update.run_background_check()
 
 
@@ -144,7 +168,9 @@ execution.register(app)
 files.register(app)
 automation.register(app)
 run.register(app)
+ssh.register(app)
 utility.register(app)
+usage.register(app)
 
 
 def main():

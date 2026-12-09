@@ -12,78 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import subprocess
-import sys
-import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Optional, Union
+
+import requests
 import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import (
     Accelerator,
+    Assignment,
     ColabRequestError,
+    HIGH_MEM_MACHINES,
     PostAssignmentResponse,
+    Shape,
+    TooManyAssignmentsError,
     Variant,
+    resolve_assign_shape,
+    shape_display_label,
 )
 from colab_cli.utils import get_status_code
 from colab_cli.state import SessionState
 from colab_cli.runtime import ColabRuntime
 
 
-def _is_scope_error(e: Exception) -> bool:
-    """True if a ColabRequestError's response body indicates a missing OAuth scope.
-
-    The frontend returns a `google.rpc.Status` with `code=7` (PERMISSION_DENIED)
-    and a `DebugInfo` payload mentioning `SCOPE_NOT_PERMITTED` /
-    "insufficient authentication scopes". Match on either substring so we
-    don't depend on the exact wording of one of them.
-    """
-    body = getattr(e, "response_body", None) or ""
-    body_str = str(body)
-    return (
-        "SCOPE_NOT_PERMITTED" in body_str
-        or "insufficient authentication scopes" in body_str
-    )
-
-
-def _scope_remediation_message(provider) -> str:
-    """User-facing remediation hint, tailored per auth provider."""
-    # Importing locally to avoid a circular import at module load time.
-    from colab_cli.auth import AuthProvider
-
-    common = (
-        "The Colab keep-alive RPC requires the "
-        "'https://www.googleapis.com/auth/colaboratory' OAuth scope."
-    )
-    if provider == AuthProvider.ADC:
-        return (
-            f"{common}\n"
-            "Re-authenticate ADC with both userinfo.email (required by the "
-            "Colab session backend at colab.research.google.com) and "
-            "colaboratory (required by the runtime service at "
-            "colab.pa.googleapis.com). The cloud-platform and openid scopes "
-            "are required by gcloud itself:\n"
-            "  gcloud auth application-default login \\\n"
-            "      --scopes=openid,"
-            "https://www.googleapis.com/auth/cloud-platform,"
-            "https://www.googleapis.com/auth/userinfo.email,"
-            "https://www.googleapis.com/auth/colaboratory\n"
-            "Then re-run `colab new`."
-        )
-    # OAuth2 (and any future provider) fallback.
-    return (
-        f"{common}\n"
-        "Delete the cached token at ~/.config/colab-cli/token.json and "
-        "re-run `colab new` to trigger a fresh consent flow that includes "
-        "the colaboratory scope."
-    )
-
-
 def _hardware_label(accelerator: str) -> str:
     """`NONE` -> `CPU`; everything else passes through."""
     return "CPU" if accelerator == "NONE" else accelerator
+
+
+# Accepted values for `--gpu` / `--tpu`, keyed by the lowercase spelling the
+# CLI accepts. Keep the order stable: it is used in `--help` and error text.
+GPU_ACCELERATORS = {
+    "t4": Accelerator.T4,
+    "l4": Accelerator.L4,
+    "g4": Accelerator.G4,
+    "h100": Accelerator.H100,
+    "a100": Accelerator.A100,
+}
+TPU_ACCELERATORS = {
+    "v5e1": Accelerator.V5E1,
+    "v6e1": Accelerator.V6E1,
+}
+
+
+def _parse_accelerator(
+    value: str, mapping: dict[str, Accelerator], flag: str
+) -> Accelerator:
+    """Look up an accelerator, raises for unknown values."""
+    accelerator = mapping.get(value.lower())
+    if accelerator is None:
+        supported = ", ".join(name.upper() for name in mapping)
+        raise typer.BadParameter(
+            f"unsupported value {value!r}. Supported: {supported}.",
+            param_hint=flag,
+        )
+    return accelerator
 
 
 def _format_session_line(
@@ -92,21 +76,112 @@ def _format_session_line(
     accelerator: str,
     variant: str,
     status: Optional[str] = None,
+    machine_shape: Optional[str] = None,
 ) -> str:
     """Single source of truth for session display lines.
 
-    Format: ``[name] endpoint | Hardware: X | Variant: Y[ | Status: Z]``.
+    Format: ``[name] endpoint | Hardware: X | Shape: Y | Variant: Z[ | Status: W]``.
     Use ``"?"`` as the name for orphaned server-side assignments with no local
     state.
     """
     parts = [
         f"[{name}] {endpoint}",
         f"Hardware: {_hardware_label(accelerator)}",
+        f"Shape: {shape_display_label(machine_shape)}",
         f"Variant: {variant}",
     ]
     if status is not None:
         parts.append(f"Status: {status}")
     return " | ".join(parts)
+
+
+def resolve_runtime_options(
+    gpu: Optional[str] = None,
+    tpu: Optional[str] = None,
+    *,
+    high_mem: bool = False,
+) -> tuple[Variant, Accelerator, Shape]:
+    """Map CLI flags to backend variant, accelerator, and machine shape."""
+    if tpu:
+        variant = Variant.TPU
+        accelerator = _parse_accelerator(tpu, TPU_ACCELERATORS, "--tpu")
+    elif gpu:
+        variant = Variant.GPU
+        accelerator = _parse_accelerator(gpu, GPU_ACCELERATORS, "--gpu")
+    else:
+        variant = Variant.DEFAULT
+        accelerator = Accelerator.NONE
+
+    shape = resolve_assign_shape(accelerator, high_mem=high_mem)
+    return variant, accelerator, shape
+
+
+def assign_runtime(
+    client,
+    *,
+    variant: Variant,
+    accelerator: Accelerator,
+    shape: Optional[Shape],
+    timeout: Optional[float] = None,
+) -> Union[PostAssignmentResponse, Assignment]:
+    """Allocate a runtime via ``client.assign`` with actionable error handling.
+
+    ``timeout`` is the HTTP timeout of each assignment request
+    (``--assign-timeout``); ``None`` keeps the default.
+    """
+    try:
+        return client.assign(
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            shape=shape,
+            timeout=timeout,
+        )
+    except TooManyAssignmentsError:
+        typer.echo(
+            "[colab] Allocation refused (precondition failed). This can mean "
+            "too many active sessions, or a temporary usage or capacity "
+            "limit for the requested runtime. Run `colab stop` to free up a "
+            "session, wait and retry, or try a different accelerator.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except requests.exceptions.ReadTimeout:
+        hardware = _hardware_label(accelerator.value)
+        typer.echo(
+            f"[colab] Allocation request for {hardware} timed out. "
+            "Run `colab sessions` to check if an assignment succeeded on the "
+            "server, or pass --assign-timeout (e.g. 600) or set "
+            "COLAB_CLI_REQUEST_TIMEOUT to allow a longer wait.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except ColabRequestError as e:
+        status = get_status_code(e)
+        if status == 400 and accelerator != Accelerator.NONE:
+            typer.echo(
+                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
+                "You may not have quota or entitlement for this accelerator on "
+                "your account. Try a different one (e.g. --gpu T4) or omit "
+                "--gpu/--tpu for a CPU runtime.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        if status in (502, 503, 504):
+            hardware = _hardware_label(accelerator.value)
+            shape_hint = " or omit --high-mem" if shape == Shape.HIGH_RAM else ""
+            typer.echo(
+                f"[colab] Backend returned HTTP {status} while allocating "
+                f"{hardware}. If this is a newly entitled or first-time Colab "
+                "account, open https://colab.research.google.com/ once in a "
+                "browser to accept the Colab Terms of Service. Otherwise, "
+                "capacity for this runtime may be temporarily unavailable; "
+                f"wait and retry, try another accelerator{shape_hint}, or "
+                "check `colab sessions`.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        raise
 
 
 def new(
@@ -116,27 +191,44 @@ def new(
     tpu: Annotated[
         Optional[str],
         typer.Option(
-            help="TPU accelerator variant. Supported: v5e1, v6e1.",
+            help=(
+                "TPU accelerator variant. Supported: "
+                f"{', '.join(name.upper() for name in TPU_ACCELERATORS)}."
+            ),
         ),
     ] = None,
     gpu: Annotated[
         Optional[str],
         typer.Option(
             help=(
-                "GPU accelerator variant. Supported: T4, L4, G4, H100, A100."
+                "GPU accelerator variant. Supported: "
+                f"{', '.join(name.upper() for name in GPU_ACCELERATORS)}."
                 "\n\nIf omitted (along with --tpu), a CPU runtime is created."
                 "\n\nAvailability varies by Colab subscription tier."
             ),
         ),
     ] = None,
+    high_mem: Annotated[
+        bool,
+        typer.Option(
+            "--high-mem",
+            help=(
+                "Request a high-RAM machine shape (CPU, T4, A100, etc.). "
+                "Requires Colab Pro or Pro+ entitlement. Ignored for "
+                "accelerators that only offer a single shape "
+                "(G4, L4, H100, v5e1, v6e1)."
+            ),
+        ),
+    ] = False,
     assign_timeout: Annotated[
         Optional[float],
         typer.Option(
             "--assign-timeout",
             help=(
-                "HTTP timeout in seconds for allocating the VM (the assignment "
-                "request). Default: the HTTP session default, 120 s; a TPU can "
-                "take longer, e.g. --assign-timeout 600."
+                "HTTP timeout in seconds for each request that allocates the VM "
+                "(the assignment requests). Default: COLAB_CLI_REQUEST_TIMEOUT "
+                "if set, else the HTTP session default, 120 s; a TPU can take "
+                "longer, e.g. --assign-timeout 600."
             ),
         ),
     ] = None,
@@ -145,47 +237,23 @@ def new(
     from colab_cli.common import state
 
     name = session or uuid.uuid4().hex[:6]
-    variant = Variant.DEFAULT
-    accelerator = Accelerator.NONE
+    variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
 
-    if tpu:
-        variant = Variant.TPU
-        accelerator = Accelerator.V5E1 if tpu.lower() == "v5e1" else Accelerator.V6E1
-    elif gpu:
-        variant = Variant.GPU
-        mapping = {
-            "a100": Accelerator.A100,
-            "h100": Accelerator.H100,
-            "l4": Accelerator.L4,
-            "t4": Accelerator.T4,
-            "g4": Accelerator.G4,
-        }
-        accelerator = mapping.get(gpu.lower(), Accelerator.A100)
+    if high_mem and accelerator not in HIGH_MEM_MACHINES:
+        typer.echo(
+            "[colab] --high-mem ignored: this accelerator only offers one "
+            "machine shape.",
+            err=True,
+        )
 
     typer.echo(f"[colab] Creating session '{name}'...")
-    try:
-        res = state.client.assign(
-            uuid.uuid4(),
-            variant=variant,
-            accelerator=accelerator,
-            timeout=assign_timeout,
-        )
-    except ColabRequestError as e:
-        # The Colab backend returns 400 when the caller is not entitled to the
-        # requested accelerator (e.g. no A100 quota). Translate that to a
-        # friendly, actionable message instead of a raw traceback. We only
-        # interpret it this way when an accelerator was actually requested;
-        # otherwise we re-raise so the user sees the real cause.
-        if get_status_code(e) == 400 and accelerator != Accelerator.NONE:
-            typer.echo(
-                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
-                "You may not have quota or entitlement for this accelerator on "
-                "your account. Try a different one (e.g. --gpu T4) or omit "
-                "--gpu/--tpu for a CPU runtime.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        raise
+    res = assign_runtime(
+        state.client,
+        variant=variant,
+        accelerator=accelerator,
+        shape=shape,
+        timeout=assign_timeout,
+    )
 
     if isinstance(res, PostAssignmentResponse):
         token = res.runtime_proxy_info.token
@@ -207,44 +275,14 @@ def new(
         token=token,
         url=url,
         endpoint=endpoint,
+        token_expires_at=(
+            res.runtime_proxy_info.expires_at()
+            if hasattr(res, "runtime_proxy_info")
+            else None
+        ),
         variant=variant.value,
         accelerator=accelerator.value,
-    )
-
-    # Pre-flight the keep-alive RPC once. If it returns 403 SCOPE_NOT_PERMITTED
-    # we know the daemon will fail and the VM would be idle-pruned. Catch
-    # it now so we (a) never leak a billable assignment, (b) surface an
-    # actionable remediation instead of a "session quietly disappeared".
-    try:
-        state.client.keep_alive_assignment(endpoint)
-    except ColabRequestError as e:
-        if get_status_code(e) == 403 and _is_scope_error(e):
-            typer.echo(
-                "[colab] Keep-alive pre-flight failed: your OAuth "
-                "credentials are missing the 'colaboratory' scope, which "
-                "is required by the Colab RuntimeService.\n",
-                err=True,
-            )
-            typer.echo(_scope_remediation_message(state.auth_provider), err=True)
-            # Don't leak the assignment we just created.
-            try:
-                state.client.unassign(endpoint)
-            except Exception:
-                pass
-            raise typer.Exit(code=1)
-        # Other failures: don't block session creation — the daemon will
-        # retry and log via the existing keep_alive_error event path.
-
-    # Persist the session BEFORE spawning the daemon so the daemon's
-    # initial `state.store.get(session_name)` check doesn't race and
-    # exit with `reason=session_not_found`. We re-persist below to also
-    # capture the daemon PID.
-    state.store.add(s)
-    s.keep_alive_pid = spawn_keep_alive(
-        endpoint,
-        name,
-        auth_provider=state.auth_provider,
-        config_path=state.config_path,
+        machine_shape=shape.name,
     )
 
     state.store.add(s)
@@ -255,6 +293,7 @@ def new(
             "endpoint": endpoint,
             "variant": variant.value,
             "accelerator": accelerator.value,
+            "machine_shape": s.machine_shape,
         },
     )
     typer.echo("[colab] Session READY.")
@@ -269,7 +308,7 @@ def restart_kernel(
     from colab_cli.common import state
 
     name = state.resolve_session(session)
-    s = state.store.get(name)
+    s = state.get_session(name)
 
     def on_started(kid):
         s.kernel_id = kid
@@ -316,6 +355,7 @@ def sessions_command():
                 endpoint=a.endpoint,
                 accelerator=a.accelerator.value,
                 variant=a.variant.name,
+                machine_shape=a.machine_shape.name,
             )
         )
 
@@ -330,6 +370,7 @@ def _print_status_for(s: SessionState) -> None:
             accelerator=s.accelerator,
             variant=s.variant,
             status=status,
+            machine_shape=s.machine_shape,
         )
     )
     if s.last_execution:
@@ -352,7 +393,8 @@ def status(
         if s:
             _print_status_for(s)
         else:
-            typer.echo(f"[colab] Session '{session}' not found.")
+            typer.echo(f"[colab] Session '{session}' not found.", err=True)
+            raise typer.Exit(1)
         return
 
     if not local_sessions:
@@ -362,164 +404,73 @@ def status(
         _print_status_for(s)
 
 
-def stop(
-    session: Annotated[
-        Optional[str], typer.Option("-s", "--session", help="Session name")
-    ] = None,
-):
-    """Stop a session"""
+def _stopOne(name: str, s: SessionState) -> None:
+    """Terminate a single session (kernel, backend, local store)."""
     from colab_cli.common import state
 
-    name = state.resolve_session(session)
-    s = state.store.get(name)
-    if not s:
-        typer.echo(f"[colab] Session '{name}' not found.")
-        return
-
     typer.echo(f"[colab] Stopping session '{name}'...")
-    if s.keep_alive_pid:
-        from colab_cli.common import kill_process
-
-        kill_process(s.keep_alive_pid)
-
     try:
-        runtime = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
-        runtime.stop(shutdown_kernel=True)
+        ColabRuntime(s.url, s.token, kernel_id=s.kernel_id).stop(shutdown_kernel=True)
     except Exception:
         pass
-
     state.client.unassign(s.endpoint)
     state.store.remove(name)
+    state.history.log_event(name, "session_terminated", {"reason": "user_requested"})
+
+
+def stop(
+    session: Annotated[
+        Optional[str],
+        typer.Option("-s", "--session", help="Session name or endpoint"),
+    ] = None,
+    allSessions: Annotated[
+        bool, typer.Option("--all", help="Stop all active sessions")
+    ] = False,
+):
+    """Stop a session, or all sessions with --all"""
+    from colab_cli.common import state
+
+    if allSessions and session is not None:
+        typer.echo("[colab] Cannot use --all with -s/--session.", err=True)
+        raise typer.Exit(code=2)
+
+    if allSessions:
+        sessions, _ = state.sync_sessions()
+        if not sessions:
+            typer.echo("[colab] No active sessions.")
+            return
+        for name, s in sessions.items():
+            _stopOne(name, s)
+        typer.echo(f"[colab] Stopped {len(sessions)} session(s).")
+        return
+
+    name = state.resolve_session(session)
+    s = state.get_session(name, ignore_missing_session=True)
+    if s is not None:
+        _stopOne(name, s)
+        typer.echo("[colab] Session terminated.")
+        return
+
+    match = next(
+        (a for a in state.client.list_assignments() if a.endpoint == name), None
+    )
+    if match is None:
+        typer.echo(f"[colab] Session '{name}' not found.", err=True)
+        raise typer.Exit(1)
+
+    typer.echo(f"[colab] Stopping session '{name}'...")
+    state.client.unassign(match.endpoint)
+    for local_name, local_s in state.store.list().items():
+        if local_s.endpoint == match.endpoint:
+            state.store.remove(local_name)
     state.history.log_event(name, "session_terminated", {"reason": "user_requested"})
     typer.echo("[colab] Session terminated.")
 
 
-def spawn_keep_alive(
-    endpoint: str, session_name: str, auth_provider=None, config_path=None
-):
-    """Spawns a detached keep-alive process.
-
-    Both `auth_provider` and `config_path` are propagated as global flags
-    so the detached child uses the same authentication strategy AND the
-    same session state file as the parent that invoked `colab new`.
-    Without this, the child inherits Typer's defaults (`--auth=oauth2`,
-    `--config=~/.config/colab-cli/sessions.json`), which causes:
-      (a) wrong auth backend, and
-      (b) the daemon's `state.store.get(session_name)` check finds nothing
-          and exits with `reason=session_not_found` when the parent used
-          `--config` to write to a non-default path.
-    """
-    cmd = [sys.executable, "-m", "colab_cli.cli"]
-    if auth_provider is not None:
-        cmd.append(f"--auth={auth_provider.value}")
-    if config_path is not None:
-        cmd.extend(["--config", config_path])
-    cmd.extend(["keep-alive", endpoint, session_name])
-    # Detach process
-    kwargs = {}
-    if sys.platform != "win32":
-        kwargs["start_new_session"] = True
-    else:
-        # https://stackoverflow.com/questions/1356540/how-can-i-make-a-python-script-run-in-the-background-as-a-service-on-windows
-        CREATE_NEW_PROCESS_GROUP = 0x00000200
-        DETACHED_PROCESS = 0x00000008
-        kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-
-    p = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        **kwargs,
-    )
-    return p.pid
-
-
-def keep_alive(
-    endpoint: Annotated[str, typer.Argument(help="Endpoint ID")],
-    session_name: Annotated[str, typer.Argument(help="Session name")],
-):
-    """Hidden command to run keep-alive loop. Terminate after 24h."""
-    from colab_cli.common import state
-
-    state.history.log_event(
-        session_name,
-        "keep_alive_started",
-        {"endpoint": endpoint, "pid": os.getpid()},
-    )
-
-    start_time = time.time()
-    # 24 hours limit
-    max_duration = 24 * 3600
-    consecutive_4xx = 0
-    iterations = 0
-    last_error: Optional[Dict[str, Any]] = None
-
-    reason = "time_limit_reached"
-    extra: Dict[str, Any] = {}
-    while time.time() - start_time < max_duration:
-        iterations += 1
-        # Check if session still exists in local state
-        s = state.store.get(session_name)
-        if not s:
-            reason = "session_not_found"
-            break
-        if s.endpoint != endpoint:
-            reason = "endpoint_mismatch"
-            extra["expected_endpoint"] = endpoint
-            extra["actual_endpoint"] = s.endpoint
-            break
-
-        try:
-            state.client.keep_alive_assignment(endpoint)
-            consecutive_4xx = 0
-            last_error = None
-        except Exception as e:
-            code = get_status_code(e)
-            response_body = getattr(e, "response_body", None)
-            err_info = {
-                "status_code": code,
-                "error_type": type(e).__name__,
-                "error": str(e)[:500],
-                "response_body": (str(response_body)[:1000] if response_body else None),
-            }
-            last_error = err_info
-            state.history.log_event(
-                session_name,
-                "keep_alive_error",
-                {
-                    **err_info,
-                    "iteration": iterations,
-                    "consecutive_4xx": consecutive_4xx
-                    + (1 if code is not None and 400 <= code < 500 else 0),
-                },
-            )
-            if code is not None and 400 <= code < 500:
-                consecutive_4xx += 1
-                if consecutive_4xx >= 2:
-                    reason = "consecutive_4xx_errors"
-                    break
-            else:
-                # For other errors (network), we retry and don't count as 4xx
-                pass
-
-        time.sleep(60)
-
-    payload: Dict[str, Any] = {
-        "reason": reason,
-        "iterations": iterations,
-        "duration_seconds": round(time.time() - start_time, 2),
-    }
-    if last_error is not None:
-        payload["last_error"] = last_error
-    payload.update(extra)
-    state.history.log_event(session_name, "keep_alive_stopped", payload)
-
-
 def register(app: typer.Typer):
     app.command()(new)
+    app.command(name="start", hidden=True)(new)
     app.command(name="sessions")(sessions_command)
     app.command(name="restart-kernel")(restart_kernel)
     app.command()(status)
     app.command()(stop)
-    app.command(hidden=True)(keep_alive)

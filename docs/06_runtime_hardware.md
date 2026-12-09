@@ -1,5 +1,6 @@
 ---
 log:
+2026-12-09: After merging upstream, `--timeout` is an idle limit (seconds without output; `0` = none), not a total; rewrote the long-job advice accordingly.
 2026-12-09: Initial measurements of the hardware behind each runtime type (`examples/probe_hardware.py`), the allocation outcome of each, and how to run long jobs. Measured from a Colab account on the CLI branch that added `--assign-timeout`.
 ---
 
@@ -44,11 +45,14 @@ CPU and T4 runtimes have 2 vCPUs. Availability changes over time and by subscrip
 planning around a runtime.
 
 ## Long jobs
-- Give `--timeout` (code execution) a value that covers the whole job, in seconds: 3600 = 1 hour, 43200 = 12 hours,
-  86400 = 24 hours. The default of 30 s ends a silent job early.
+- `--timeout` on `colab run` / `colab exec` is an idle limit, not a total: the run fails with `TimeoutError` when the
+  kernel sends nothing for that many seconds (default 30; `0` means no limit; `src/colab_cli/runtime.py`). For a long
+  job, print progress more often than `--timeout`, or set it above the longest silent stretch (a step that prints
+  nothing for 20 minutes needs `--timeout 1800` or more). `--timeout 0` also works, but then a hung kernel is never
+  detected.
 - Print progress with `print(..., flush=True)`: output through a pipe or a non-interactive kernel is buffered, so
-  progress would not show until the end.
-- Before a long job, run a short probe (40–60 s, one line every 10 s with `flush=True`) under `--timeout 120` and
-  check that nothing raises `TimeoutError` after 30 s.
+  progress would not reach the CLI until the end, and the idle limit would fire meanwhile.
+- Before a long job, run a short probe (40–60 s, one line every 10 s with `flush=True`) with the `--timeout` you plan
+  to use, and check that the lines arrive as they are printed (not all at the end) and nothing raises `TimeoutError`.
 - While it runs, `colab status` or `colab sessions` shows the session; `colab stop` releases a wedged or unneeded
   runtime. For a TPU, add `--assign-timeout 600` so the allocation itself does not time out.
