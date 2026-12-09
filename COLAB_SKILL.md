@@ -1,6 +1,14 @@
+---
+name: colab
+description: "Operate Google Colab via the `colab` CLI — provision GPU/TPU/CPU VM sessions, run local Python/notebooks/shell on the remote kernel, sync files, install packages, and export history as notebooks. Activate whenever the task needs a remote Colab runtime, cloud GPU/TPU, or `colab new/exec/run/stop` style operations."
+trigger: colab
+---
+
 # Skill: Colab Session Operator
 
 Operate Google Colab environments via the `colab` CLI: provision GPU/TPU sessions, run Python/shell on the VM, sync files, and capture work as notebooks.
+
+> `uv tool install google-colab-cli` installs the `colab` CLI at `~/.local/bin/colab`. Run `colab skill` to reprint this guidance, or `colab readme` for the full README.
 
 ## When to activate
 - Creating or managing TPU/GPU sessions.
@@ -16,7 +24,8 @@ Operate Google Colab environments via the `colab` CLI: provision GPU/TPU session
 - **`colab` is fire-and-forget.** Each command authenticates, does one thing, and exits. A detached background daemon (spawned by `colab new`) handles keep-alive; you don't manage it.
 
 ## Authentication (the #1 thing that blocks agents)
-- The global flag is `--auth={adc,oauth2}` and the **default is `adc`** (Application Default Credentials). It must come *before* the subcommand: `colab --auth=adc new -s x`.
+- The global flag is `--auth={adc,oauth2}` and the **default is `adc`** (Application Default Credentials) in this repository. It must come *before* the subcommand: `colab --auth=adc new -s x`.
+- **Released PyPI builds up to at least v0.5.11 still default to `oauth2`** (a browser InstalledAppFlow on `localhost:8200`). With such a build, headless/agent use MUST pass `--auth=adc` explicitly on every call (`colab --auth=adc sessions`, ...). Check with `colab --help` → `--auth ... [default: ...]`. If a command unexpectedly prints a `https://accounts.google.com/o/oauth2/auth?...` URL and hangs, it fell back to the oauth2 browser flow: Ctrl-C and re-run with `--auth=adc`.
 - **ADC setup** (most reliable for headless/agent use). The Colab backends need a specific scope set, so re-mint ADC with all four scopes:
   ```bash
   gcloud auth application-default login \
@@ -37,7 +46,9 @@ Operate Google Colab environments via the `colab` CLI: provision GPU/TPU session
 - `colab new -s <name>` (CPU). Add `--gpu A100` or `--tpu v6e1` for accelerators. **Always pass `-s <name>`** — an omitted name is auto-generated as a random 6-hex string, which makes later commands ambiguous.
 - Supported `--gpu`: `T4`, `L4`, `G4`, `H100`, `A100`. Supported `--tpu`: `v5e1`, `v6e1`.
 - **Gotcha**: an unrecognized `--gpu` value silently falls back to **A100** (which then usually fails the next step). A `400` on `colab new` with an accelerator means no quota/entitlement for it on this account — fall back to `--gpu T4` or omit the flag for CPU.
-- Accelerator availability is tier-gated; most accounts can only get CPU. Don't assume a GPU/TPU will allocate.
+- Accelerator availability is tier-gated; most accounts can only get CPU. Don't assume a GPU/TPU will allocate. A `503 Service Unavailable` on the assignment means no machine of that type is free right now (retry later), not a missing entitlement.
+- **Allocation timeout**: `--assign-timeout SECONDS` (on `new` and `run`) sets the HTTP timeout of the assignment requests; the default is the HTTP session's 120 s. A TPU assignment can exceed it (`ReadTimeout ... (read timeout=120)`), e.g. use `--assign-timeout 600`. `--timeout` does not cover allocation, only code execution.
+- **Hardware per runtime** (vCPUs, RAM, GPU, measured): `docs/06_runtime_hardware.md`. The CPU and T4 runtimes have only 2 vCPUs and 12.7 GiB RAM.
 
 ### Execute
 - **Preferred**: `colab exec -s <name> -f <script.py>` runs a local script on the remote VM (read locally, sent to the kernel — no manual upload needed).
@@ -53,6 +64,7 @@ Operate Google Colab environments via the `colab` CLI: provision GPU/TPU session
 - **Stream separation**: `colab run` writes its own `[colab] ...` chatter to **stderr** and the script's output to **stdout** — so `colab run job.py > out.txt` captures only the script's stdout. (`colab exec` streams the script's stdout/stderr live to your stdout/stderr.)
 - Works as a shebang: `#!/usr/bin/env -S colab run --gpu T4` makes a `chmod +x`'d `.py` a self-contained "rent a GPU, run, clean up" script. After editing CLI behavior, reinstall before testing shebangs — they resolve `colab` via `$PATH`, not the editable install.
 - A nonexistent script path exits non-zero **before** allocating a VM (no wasted compute).
+- **Long jobs**: pass a `--timeout` large enough for the whole job, in seconds (3600 = 1 h, 43200 = 12 h, 86400 = 24 h); the default of 30 s cuts it off. Print progress with `print(..., flush=True)`, since output through a pipe is buffered. Before a long job, run a short probe (40–60 s, one line every 10 s, `flush=True`) with `--timeout 120` to confirm nothing raises `TimeoutError` after 30 s. Watch it with `colab status` or `colab sessions`; release a wedged runtime with `colab stop`.
 
 ### Automate
 - `colab auth -s <name>` — VM-side GCP creds, needed before in-VM GCS/BigQuery calls (interactive; not agent-runnable).
@@ -77,3 +89,4 @@ Operate Google Colab environments via the `colab` CLI: provision GPU/TPU session
 - "Session not found" / 404 / 401 on exec: the backend pruned the VM. `colab exec`/`repl` detect this and clean up local state automatically — run `colab sessions` and re-create with `colab new`.
 - Execution timeout or wedged kernel: `colab restart-kernel -s <name>` (keeps the VM, resets the kernel), or `colab stop` then `colab new`.
 - Keep-alive daemon died (`colab log` shows `keep_alive_stopped reason=consecutive_4xx_errors`): almost always the missing `colaboratory` scope — re-auth per the Authentication section.
+- **"Session '<name>' appears to be lost (404/401). Cleaning up." while the VM is still assigned** (observed 2026-10-08, v0.5.11, ADC, a CPU VM polled with `colab exec` every 5 minutes): about 1 hour after `colab new`, one `exec` got 401/404; the CLI deleted the local record (`history/<name>.jsonl` ends with `session_terminated reason=pruned`), but `colab sessions` still listed the VM as `[?]` (no local name), so it kept billing and could not be stopped with `colab stop -s`. Cause not verified; the next ADC call printed "Failed to obtain valid ADC credentials. Trying to refresh", so an expired access token is the likely trigger. What worked to release it: `~/.local/share/uv/tools/google-colab-cli/bin/python -c 'from colab_cli.common import state; from colab_cli.auth import AuthProvider; state.auth_provider = AuthProvider.ADC; state.client.unassign("<endpoint from colab sessions>")'`, then `colab sessions` shows nothing. For long jobs: run them with `nohup` on the VM and keep a single exec under an hour, or expect to re-create the session; always check `colab sessions` for `[?]` rows at the end.
