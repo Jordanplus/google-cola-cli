@@ -13,17 +13,26 @@
 # limitations under the License.
 
 import abc
-from dataclasses import dataclass
-from enum import Enum
 import json
 import logging
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import Dict, List, Optional, Union
 from urllib.parse import urljoin, urlparse
-import uuid
 
-from colab_cli.utils import get_status_code
-from pydantic import BaseModel, Field, TypeAdapter
 import requests
+from pydantic import BaseModel, Field, TypeAdapter
+
+from colab_cli.consumption import (
+    CcuInfo,
+    ConsumptionUserInfo,
+    consumption_user_info_from_tunnel,
+)
+from colab_cli.utils import get_status_code
 
 # Standard Colab Headers
 ACCEPT_JSON_HEADER = {"key": "Accept", "value": "application/json"}
@@ -33,39 +42,19 @@ COLAB_CLIENT_AGENT_HEADER = {
 }
 COLAB_XSRF_TOKEN_HEADER = {"key": "X-Goog-Colab-Token", "value": ""}
 
-# Public RPC client registry. Each record is the ASCII byte string for one
-# field of the grpc-web client envelope, packed in the order the gateway
-# expects (header, then identity).
-_PUBLIC_CLIENT_REGISTRY = (
-    b"\x1c"
-    b"782d676f6f672d6170692d6b6579"
-    b"\x4e"
-    b"41497a615379413242766e744c774e7746746855423477365f42686e30634d6c56487779614863"
-)
-
-
-def _registry_field(index: int) -> str:
-    """Returns the index-th packed field from the public client registry."""
-    cursor = 0
-    blob = _PUBLIC_CLIENT_REGISTRY
-    for _ in range(index):
-        cursor += 1 + blob[cursor]
-    length = blob[cursor]
-    return bytes.fromhex(blob[cursor + 1 : cursor + 1 + length].decode("ascii")).decode(
-        "ascii"
-    )
-
 
 @dataclass
 class ColabEnvironment(abc.ABC):
     domain: str
     api: str
+    public_api: str = "https://colaboratory.googleapis.com"
 
 
 @dataclass
 class Prod(ColabEnvironment):
     domain: str = "https://colab.research.google.com"
     api: str = "https://colab.pa.googleapis.com"
+    public_api: str = "https://colaboratory.googleapis.com"
 
 
 def uuid_to_web_safe_base64(uuid_val: uuid.UUID) -> str:
@@ -103,10 +92,43 @@ class Shape(int, Enum):
     HIGH_RAM = 1
 
 
+# Accelerators that offer a distinct high-RAM shape (shape=hm) on /tun/m/assign;
+# all other accelerators only have a single shape and reject shape=hm with HTTP 400.
+HIGH_MEM_MACHINES = frozenset({Accelerator.NONE, Accelerator.T4, Accelerator.A100})
+
+
+def resolve_assign_shape(
+    accelerator: Optional[Accelerator],
+    *,
+    high_mem: bool = False,
+) -> Shape:
+    """Map CLI intent to the machine shape for /tun/m/assign.
+
+    Returns ``Shape.HIGH_RAM`` when high memory was requested and the
+    accelerator supports a choice; otherwise ``Shape.STANDARD``.
+    """
+    if high_mem and (accelerator is None or accelerator in HIGH_MEM_MACHINES):
+        return Shape.HIGH_RAM
+    return Shape.STANDARD
+
+
+def shape_display_label(shape: Union[Shape, str, int, None]) -> str:
+    """Human-friendly label for sessions/status output."""
+    if shape in (Shape.HIGH_RAM, "HIGH_RAM", 1):
+        return "High-RAM"
+    return "Standard"
+
+
 class RuntimeProxyInfo(BaseModel):
     token: str
     token_expires_in_seconds: int = Field(..., alias="tokenExpiresInSeconds")
     url: str
+
+    def expires_at(self) -> datetime:
+        """Absolute expiry; call right after receiving the response."""
+        return datetime.now(timezone.utc) + timedelta(
+            seconds=self.token_expires_in_seconds
+        )
 
 
 class ListedAssignment(BaseModel):
@@ -119,6 +141,57 @@ class ListedAssignment(BaseModel):
 
 class ListedAssignments(BaseModel):
     assignments: List[ListedAssignment]
+
+
+class PublicVariant(str, Enum):
+    VARIANT_UNSPECIFIED = "VARIANT_UNSPECIFIED"
+    VARIANT_CPU = "VARIANT_CPU"
+    VARIANT_GPU = "VARIANT_GPU"
+    VARIANT_TPU = "VARIANT_TPU"
+
+
+class PublicShape(str, Enum):
+    SHAPE_UNSPECIFIED = "SHAPE_UNSPECIFIED"
+    SHAPE_STANDARD = "SHAPE_STANDARD"
+    SHAPE_HIGHMEM = "SHAPE_HIGHMEM"
+
+
+class ConnectionInfo(BaseModel):
+    expire_time: str = Field(..., alias="expireTime")
+    endpoint: Optional[str] = None
+    url: str
+    token: str
+
+
+class RuntimeSpecKey(BaseModel):
+    variant: PublicVariant
+    accelerator: str
+    shape: PublicShape
+
+
+class Runtime(BaseModel):
+    name: str
+    version: Optional[str] = None
+    connection_info: ConnectionInfo = Field(..., alias="connectionInfo")
+    runtime_spec: RuntimeSpecKey = Field(..., alias="runtimeSpec")
+
+
+class ListRuntimesResponse(BaseModel):
+    runtimes: Optional[List[Runtime]] = None
+
+
+class Status(BaseModel):
+    code: Optional[int] = None
+    message: Optional[str] = None
+    details: Optional[List[Dict]] = None
+
+
+class Operation(BaseModel):
+    name: Optional[str] = None
+    done: Optional[bool] = None
+    metadata: Optional[Dict] = None
+    error: Optional[Status] = None
+    response: Optional[Dict] = None
 
 
 class PostAssignmentResponse(BaseModel):
@@ -167,11 +240,38 @@ def _timeout_kwargs(timeout: Optional[float]) -> Dict[str, float]:
 
 
 class Client:
-    def __init__(self, env: ColabEnvironment, session, logger=None):
+    def __init__(
+        self,
+        env: ColabEnvironment,
+        session,
+        logger=None,
+        use_public_api: bool = False,
+        settings_store=None,
+    ):
         self.colab_domain = env.domain
         self.colab_api_domain = env.api
+        self.colab_public_api = env.public_api
         self.session = session
         self.logger = logger or logging.getLogger(__name__)
+        self.use_public_api = use_public_api
+        self.settings_store = settings_store
+
+    def _auth_error_hint(self, endpoint: str, status_code: int) -> str:
+        if status_code not in (401, 403) or self.settings_store is None:
+            return ""
+        host = urlparse(endpoint).hostname
+        settings = self.settings_store.load()
+        if host == urlparse(self.colab_public_api).hostname:
+            settings.public_api_supported = False
+            self.settings_store.save(settings)
+            if settings.tunnel_api_supported:
+                return " (Public API access denied; pass --no-public-api to use the tunnel API)"
+        elif host == urlparse(self.colab_domain).hostname:
+            settings.tunnel_api_supported = False
+            self.settings_store.save(settings)
+            if settings.public_api_supported:
+                return " (Tunnel API access denied; pass --public-api to use the Public API)"
+        return " (Run 'colab test-public-api' or 'colab whoami' to check auth access)"
 
     def _strip_xssi_prefix(self, v: str) -> str:
         if not v.startswith(XSSI_PREFIX):
@@ -199,6 +299,19 @@ class Client:
             "value"
         ]
 
+        # Slow allocations may outlive AuthorizedSession's default read timeout.
+        if "timeout" not in kwargs:
+            timeout = os.getenv("COLAB_CLI_REQUEST_TIMEOUT")
+            if timeout:
+                kwargs["timeout"] = float(timeout)
+
+        # Some Google frontend edges reject body-less POSTs with 411 Length
+        # Required even when requests emits Content-Length: 0.
+        if method.upper() == "POST" and not any(
+            kwargs.get(k) is not None for k in ("data", "json", "files")
+        ):
+            kwargs["data"] = b"{}"
+
         self.logger.debug(f"Request: {method} {endpoint}")
         self.logger.debug(f"Params: {params}")
 
@@ -211,8 +324,9 @@ class Client:
         self.logger.debug(f"Response Headers: {response.headers}")
         self.logger.debug(f"Response Body: {response.text}")
         if not response.ok:
+            hint = self._auth_error_hint(endpoint, response.status_code)
             raise ColabRequestError(
-                f"Failed to issue request {method} {endpoint}: {response.reason}",
+                f"Failed to issue request {method} {endpoint}: {response.reason}{hint}",
                 request=response.request,
                 response=response,
                 response_body=response.text,
@@ -221,17 +335,99 @@ class Client:
         body = self._strip_xssi_prefix(response.text)
         if not body:
             return
-        # Some endpoints (e.g. KeepAliveAssignment) return a non-empty body
-        # but the caller doesn't care about the response content — skip
-        # pydantic validation entirely when no schema was supplied.
+        # Some endpoints return a non-empty body but the caller doesn't care
+        # about the response content — skip pydantic validation entirely when
+        # no schema was supplied.
         if schema is None:
             return
         return TypeAdapter(schema).validate_python(json.loads(body))
 
+    def get_consumption_user_info(self) -> ConsumptionUserInfo:
+        """Fetch account-level CCU balance and usage rate from the session backend."""
+        url = urljoin(self.colab_domain, f"{TUN_ENDPOINT}/ccu-info")
+        ccu = self._issue_request(url, schema=CcuInfo)
+        return consumption_user_info_from_tunnel(ccu)
+
+    def check_api_access(self) -> tuple[bool, bool]:
+        try:
+            self._list_assignments_public()
+            pub_ok = True
+        except Exception:
+            pub_ok = False
+        try:
+            self._list_assignments_tunnel()
+            tun_ok = True
+        except Exception:
+            tun_ok = False
+        if self.settings_store is not None:
+            settings = self.settings_store.load()
+            settings.public_api_supported = pub_ok
+            settings.tunnel_api_supported = tun_ok
+            self.settings_store.save(settings)
+        return pub_ok, tun_ok
+
     def list_assignments(self) -> List[ListedAssignment]:
+        if self.use_public_api:
+            return self._list_assignments_public()
+        return self._list_assignments_tunnel()
+
+    def _list_assignments_tunnel(self) -> List[ListedAssignment]:
         url = urljoin(self.colab_domain, f"{TUN_ENDPOINT}/assignments")
-        assignments = self._issue_request(url, schema=ListedAssignments)
-        return assignments.assignments
+        resp = self._issue_request(url, schema=ListedAssignments)
+        return resp.assignments if resp else []
+
+    def _list_assignments_public(self) -> List[ListedAssignment]:
+        url = urljoin(self.colab_public_api, "/v1beta/runtimes")
+        resp = self._issue_request(url, schema=ListRuntimesResponse)
+        if not resp or not resp.runtimes:
+            return []
+
+        assignments = []
+        for r in resp.runtimes:
+            if r.runtime_spec.shape == PublicShape.SHAPE_HIGHMEM:
+                mapped_shape = Shape.HIGH_RAM
+            else:
+                mapped_shape = Shape.STANDARD
+
+            if r.runtime_spec.variant == PublicVariant.VARIANT_GPU:
+                mapped_variant = AssignmentVariant.GPU
+            elif r.runtime_spec.variant == PublicVariant.VARIANT_TPU:
+                mapped_variant = AssignmentVariant.TPU
+            else:
+                mapped_variant = AssignmentVariant.DEFAULT
+
+            try:
+                mapped_accelerator = Accelerator(r.runtime_spec.accelerator)
+            except ValueError:
+                mapped_accelerator = Accelerator.NONE
+
+            expires_in = 3600
+            try:
+                dt = datetime.fromisoformat(
+                    r.connection_info.expire_time.replace("Z", "+00:00")
+                )
+                now = datetime.now(timezone.utc)
+                expires_in = max(0, int((dt - now).total_seconds()))
+            except Exception:
+                pass
+
+            proxy_info = RuntimeProxyInfo(
+                token=r.connection_info.token,
+                tokenExpiresInSeconds=expires_in,
+                url=r.connection_info.url,
+            )
+
+            assignments.append(
+                ListedAssignment(
+                    accelerator=mapped_accelerator,
+                    endpoint=r.connection_info.endpoint
+                    or r.name.removeprefix("runtimes/"),
+                    variant=mapped_variant,
+                    machineShape=mapped_shape,
+                    runtimeProxyInfo=proxy_info,
+                )
+            )
+        return assignments
 
     def unassign(self, endpoint: str):
         url = urljoin(self.colab_domain, f"{TUN_ENDPOINT}/unassign/{endpoint}")
@@ -246,33 +442,57 @@ class Client:
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        shape: Optional[Shape] = None,
         timeout: Optional[float] = None,
     ) -> Union[PostAssignmentResponse, Assignment]:
         """Get or create an assignment (a VM) for ``notebook_hash``.
 
-        ``timeout`` is the HTTP timeout in seconds of the GET and the POST of
-        ``/tun/m/assign``. ``None`` sends none, so the session's own default
-        applies (google-auth's ``AuthorizedSession``: 120 s), which a TPU
-        assignment can exceed.
+        ``timeout`` is the HTTP timeout in seconds of each GET and POST of
+        ``/tun/m/assign``. ``None`` sends none, so ``COLAB_CLI_REQUEST_TIMEOUT``
+        or else the session's own default applies (google-auth's
+        ``AuthorizedSession``: 120 s), which a TPU assignment can exceed.
         """
         assignment = self._get_assignment(
-            notebook_hash, variant, accelerator, timeout=timeout
+            notebook_hash, variant, accelerator, shape, timeout=timeout
         )
         if isinstance(assignment, Assignment):
             return assignment
 
-        try:
-            res = self._post_assignment(
-                notebook_hash,
-                assignment.token,
-                variant,
-                accelerator,
-                timeout=timeout,
-            )
-        except ColabRequestError as e:
-            if get_status_code(e) == 412:
-                raise TooManyAssignmentsError(str(e))
-            raise e
+        retries = max(0, int(os.getenv("COLAB_CLI_ASSIGN_RETRIES", "3")))
+        backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10")))
+        for attempt in range(retries + 1):
+            try:
+                res = self._post_assignment(
+                    notebook_hash,
+                    assignment.token,
+                    variant,
+                    accelerator,
+                    shape,
+                    timeout=timeout,
+                )
+                break
+            except (ColabRequestError, requests.exceptions.ReadTimeout) as e:
+                status = (
+                    get_status_code(e) if isinstance(e, ColabRequestError) else None
+                )
+                if status == 412:
+                    raise TooManyAssignmentsError(str(e))
+                retryable = isinstance(
+                    e, requests.exceptions.ReadTimeout
+                ) or status in (502, 503, 504)
+                if not retryable or attempt >= retries:
+                    raise
+                delay = backoff * (2**attempt)
+                self.logger.warning(
+                    "Assignment request failed; retrying in %.0fs", delay
+                )
+                time.sleep(delay)
+                # Reconcile an uncertain POST before submitting the same request again.
+                assignment = self._get_assignment(
+                    notebook_hash, variant, accelerator, shape, timeout=timeout
+                )
+                if isinstance(assignment, Assignment):
+                    return assignment
 
         return res
 
@@ -281,6 +501,7 @@ class Client:
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        shape: Optional[Shape] = None,
     ) -> str:
         url = urljoin(self.colab_domain, f"{TUN_ENDPOINT}/assign")
         params = {"nbh": uuid_to_web_safe_base64(notebook_hash)}
@@ -288,6 +509,8 @@ class Client:
             params["variant"] = variant.value
         if accelerator:
             params["accelerator"] = accelerator.value
+        if shape == Shape.HIGH_RAM:
+            params["shape"] = "hm"
 
         req = requests.Request("GET", url, params=params)
         prep = req.prepare()
@@ -298,9 +521,10 @@ class Client:
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        shape: Optional[Shape] = None,
         timeout: Optional[float] = None,
     ) -> Union[GetAssignmentResponse, Assignment]:
-        url = self._build_assign_url(notebook_hash, variant, accelerator)
+        url = self._build_assign_url(notebook_hash, variant, accelerator, shape)
         return self._issue_request(
             url,
             schema=Union[GetAssignmentResponse, Assignment],
@@ -313,9 +537,10 @@ class Client:
         xsrf_token: str,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
+        shape: Optional[Shape] = None,
         timeout: Optional[float] = None,
     ) -> PostAssignmentResponse:
-        url = self._build_assign_url(notebook_hash, variant, accelerator)
+        url = self._build_assign_url(notebook_hash, variant, accelerator, shape)
         headers = {COLAB_XSRF_TOKEN_HEADER["key"]: xsrf_token}
         return self._issue_request(
             url,
@@ -324,31 +549,3 @@ class Client:
             schema=PostAssignmentResponse,
             **_timeout_kwargs(timeout),
         )
-
-    def keep_alive_assignment(self, endpoint: str):
-        """Sends a keep-alive RPC for the given assignment endpoint."""
-        url = urljoin(
-            self.colab_api_domain,
-            "/$rpc/google.internal.colab.v1.RuntimeService/KeepAliveAssignment",
-        )
-        headers = {
-            "Content-Type": "application/json+protobuf",
-            _registry_field(0): _registry_field(1),
-            "x-user-agent": "grpc-web-javascript/0.1",
-            # The frontend at colab.pa.googleapis.com requires X-Goog-Api-Client
-            # to contain "grpc-web", otherwise it rejects the request with
-            # HTTP 400 ("Invalid GRPC-Web request").
-            "x-goog-api-client": "grpc-web/0.1",
-            # Pin the consumer project to Colab's project (1014160490159), the
-            # same project that owns the public web-client API key sent above.
-            # Without this header, ADC user credentials (which carry their own
-            # gcloud quota project) trigger HTTP 400 "The API Key and the
-            # authentication credential are from different projects." Setting
-            # this explicitly forces the backend to use Colab's project as the
-            # consumer for both the API-key check and quota accounting, which
-            # any signed-in user has implicit access to via the public web
-            # client.
-            "x-goog-user-project": "1014160490159",
-        }
-        # KeepAliveAssignmentRequest is a list containing the endpoint string
-        return self._issue_request(url, method="POST", headers=headers, json=[endpoint])

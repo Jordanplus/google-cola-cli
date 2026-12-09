@@ -202,40 +202,6 @@ def log(
                 typer.echo(f"[{ts}] INPT: {event.get('prompt', '').strip()}")
             elif etype == "input_reply":
                 typer.echo(f"[{ts}] RPLY: {event.get('value', '').strip()}")
-            elif etype == "keep_alive_started":
-                typer.echo(
-                    f"[{ts}] KEEP: started endpoint={event.get('endpoint')} pid={event.get('pid')}"
-                )
-            elif etype == "keep_alive_error":
-                msg = (
-                    f"[{ts}] KEEP: error iter={event.get('iteration')} "
-                    f"status={event.get('status_code')} "
-                    f"type={event.get('error_type')} "
-                    f"msg={event.get('error', '')[:120]}"
-                )
-                body = event.get("response_body")
-                if body:
-                    msg += f" body={body[:300]}"
-                typer.echo(msg)
-            elif etype == "keep_alive_stopped":
-                msg = (
-                    f"[{ts}] KEEP: stopped reason={event.get('reason')} "
-                    f"iters={event.get('iterations')} "
-                    f"duration={event.get('duration_seconds')}s"
-                )
-                last_err = event.get("last_error")
-                if last_err:
-                    msg += (
-                        f" last_error=[status={last_err.get('status_code')} "
-                        f"type={last_err.get('error_type')} "
-                        f"msg={str(last_err.get('error', ''))[:120]}]"
-                    )
-                if event.get("expected_endpoint") or event.get("actual_endpoint"):
-                    msg += (
-                        f" expected={event.get('expected_endpoint')} "
-                        f"actual={event.get('actual_endpoint')}"
-                    )
-                typer.echo(msg)
             else:
                 typer.echo(f"[{ts}] EVENT: {etype}")
 
@@ -351,13 +317,13 @@ def update_command(
             help=(
                 "After checking, run 'pip install -U google-colab-cli' to "
                 "upgrade the CLI in place. No-op if already up to date. "
-                "Linux only."
+                "Linux and macOS only."
             ),
         ),
     ] = False,
 ):
     """Check for latest version and print if an update is available"""
-    auto_update.check_for_updates(quiet=False)
+    latest = auto_update.check_for_updates(quiet=False)
     if not install:
         return
 
@@ -368,12 +334,7 @@ def update_command(
         )
         raise typer.Exit(code=1)
 
-    # Skip the install when the current version already matches (or exceeds)
-    # the latest known version, to avoid an unnecessary subprocess call.
-    settings = state.settings_store.load()
-    if settings.latest_version and not auto_update._is_newer(
-        settings.latest_version, auto_update.get_app_version()
-    ):
+    if not auto_update._is_newer(latest, auto_update.get_app_version()):
         return
 
     auto_update.self_install()
@@ -417,19 +378,98 @@ def readme():
 
 
 def skill():
-    """Print the bundled COLAB_SKILL.md file"""
-    _print_resource("COLAB_SKILL.md")
+    """Print the bundled SKILL.md file"""
+    _print_resource("SKILL.md")
+
+
+def test_public_api():
+    """Probe and cache whether active credentials can access the Public and Tunnel APIs."""
+    from colab_cli.common import state
+
+    pub_ok, tun_ok = state.client.check_api_access()
+    typer.echo(
+        f"Public API (colaboratory.googleapis.com): {'OK' if pub_ok else 'FAILED'}"
+    )
+    typer.echo(
+        f"Tunnel API (colab.research.google.com):   {'OK' if tun_ok else 'FAILED'}"
+    )
+
+
+def logout():
+    """Sign out by clearing the local OAuth2 token
+
+    Removes cached OAuth2 credentials and local runtime proxy tokens without
+    revoking the shared Google Cloud SDK OAuth grant or stopping running VMs.
+    """
+    import logging
+
+    from colab_cli.auth import AuthProvider, clear_oauth_token
+    from colab_cli.common import state
+
+    if state.auth_provider == AuthProvider.ADC:
+        typer.echo(
+            "[colab] Using --auth=adc. Run 'gcloud auth application-default "
+            "revoke' to sign out."
+        )
+        return
+
+    try:
+        removed = clear_oauth_token()
+    except Exception as e:
+        logging.getLogger(__name__).warning("Failed to clear OAuth token: %s", e)
+        typer.echo(
+            f"[colab] Failed to clear OAuth token ({e}).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo("[colab] Logged out." if removed else "[colab] Already logged out.")
+
+    try:
+        settings = state.settings_store.load()
+        if (
+            settings.public_api_supported is not None
+            or settings.tunnel_api_supported is not None
+        ):
+            settings.public_api_supported = None
+            settings.tunnel_api_supported = None
+            state.settings_store.save(settings)
+    except Exception:
+        pass
+
+    try:
+        active = state.store.list()
+        for s in active.values():
+            if s.token or s.token_expires_at is not None:
+                s.token = ""
+                s.token_expires_at = None
+                state.store.add(s)
+    except Exception as e:
+        typer.echo(
+            f"[colab] Warning: Could not update local session cache ({e}).",
+            err=True,
+        )
+        return
+
+    if active:
+        typer.echo(
+            f"[colab] Warning: {len(active)} local session(s) may still be "
+            "running on the previous account.",
+            err=True,
+        )
 
 
 def register(app: typer.Typer):
     app.command()(pay)
     app.command()(log)
+    app.command()(logout)
     app.command(name="url")(url)
     app.command(name="version")(version_command)
     app.command(name="update")(update_command)
     # Developer-only debugging aid; hidden from `colab --help` but still
     # reachable via `colab whoami` / `colab whoami --help`.
     app.command(name="whoami", hidden=True)(whoami)
+    app.command(name="test-public-api", hidden=True)(test_public_api)
     app.command(name="readme")(readme)
     app.command(name="README", hidden=True)(readme)
     app.command(name="skill")(skill)

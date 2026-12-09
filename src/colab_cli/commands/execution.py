@@ -20,18 +20,61 @@ import sys
 import typer
 import uuid
 from nbformat.v4 import new_output
-from typing import Optional
+from rich.console import Console
+from typing import List, Optional
 from typing_extensions import Annotated
 
 from colab_cli.runtime import ColabRuntime
-from colab_cli.utils import handle_image, is_terminal_error
-from colab_cli.console import connect_console
+from colab_cli.utils import handle_image, is_terminal_error, render_display_data
+
+_console = Console()
 
 TITLE_REGEX = re.compile(r"^\s*#\s*@title\s+(.*)", re.MULTILINE)
+ENV_KEY_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def is_stdin_tty():
-    return sys.stdin.isatty()
+def is_stdin_tty() -> bool:
+    """True if stdin is a terminal."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def is_stdout_tty() -> bool:
+    """True if stdout is a terminal."""
+    return sys.stdout is not None and sys.stdout.isatty()
+
+
+def _parse_env_vars(env: Optional[List[str]]) -> dict[str, str]:
+    """Parse repeatable --env KEY=VALUE entries into an ordered mapping."""
+    env_vars = {}
+    for item in env or []:
+        if "=" not in item:
+            typer.echo(
+                f"[colab] Invalid --env value {item!r}. Expected KEY=VALUE.",
+                err=True,
+            )
+            raise typer.Exit(2)
+
+        key, value = item.split("=", 1)
+        if not ENV_KEY_REGEX.fullmatch(key):
+            typer.echo(
+                f"[colab] Invalid --env key {key!r}. Expected a valid "
+                "environment variable name.",
+                err=True,
+            )
+            raise typer.Exit(2)
+
+        env_vars[key] = value
+    return env_vars
+
+
+def _build_env_prelude(env_vars: dict[str, str]) -> str:
+    """Build Python source that sets environment variables in the remote kernel."""
+    if not env_vars:
+        return ""
+
+    lines = ["import os"]
+    lines.extend(f"os.environ[{key!r}] = {value!r}" for key, value in env_vars.items())
+    return "\n".join(lines) + "\n"
 
 
 def save_output(outputs, cell):
@@ -79,8 +122,9 @@ def display_output(out, output_image=None):
         stream.flush()
     elif "data" in out:
         data = out["data"]
-        if text := data.get("text/plain"):
-            typer.echo(text)
+        text = render_display_data(data)
+        if text is not None:
+            _console.print(text)
         if png := data.get("image/png"):
             handle_image(png, "image/png", target_path=output_image)
         elif jpeg := data.get("image/jpeg"):
@@ -98,6 +142,75 @@ def display_output(out, output_image=None):
         pass
 
 
+def _is_systemexit(out: dict) -> bool:
+    """True iff this kernel output represents `raise SystemExit(...)` / `sys.exit(...)`."""
+    return out.get("output_type") == "error" and out.get("ename") == "SystemExit"
+
+
+def _systemexit_code(out: dict) -> int:
+    """Map an IPython SystemExit error output to CPython's integer exit status.
+
+    Because a Colab Jupyter kernel must stay alive across executions, IPython
+    catches `SystemExit` and reports it as `output_type == "error"`
+    (`ename == "SystemExit"`) instead of terminating the kernel process.
+    Treating it like an uncaught exception would turn `sys.exit(0)` (e.g.
+    `argparse --help`, `unittest.main()`) into exit 1 and collapse `sys.exit(N)`
+    into 1. Mirror CPython instead:
+      - `sys.exit()` / `sys.exit(None)` / `sys.exit(0)` -> 0
+      - `sys.exit(<int>)`                                -> <int>
+      - `sys.exit('msg')` (any non-int)                  -> 1
+    """
+    evalue = (out.get("evalue") or "").strip()
+    if evalue in ("", "None", "0"):
+        return 0
+    try:
+        return int(evalue)
+    except ValueError:
+        return 1
+
+
+def _exit_code_from_outputs(outputs: list[dict]) -> int:
+    """Derive the CLI exit code from a cell's kernel outputs.
+
+    `SystemExit` follows CPython exit-code semantics (see `_systemexit_code`);
+    any other `output_type == "error"` (uncaught exception, SyntaxError) is 1.
+    """
+    code = 0
+    for out in outputs:
+        if out.get("output_type") != "error":
+            continue
+        if _is_systemexit(out):
+            ec = _systemexit_code(out)
+            code = ec if ec != 0 else code
+        else:
+            return 1
+    return code
+
+
+def _make_script_output_hook(output_image: Optional[str] = None):
+    """Build an `output_hook` that renders outputs while giving `SystemExit` CPython UX.
+
+    IPython renders `SystemExit` with `"An exception has occurred, use %tb to
+    see the full traceback."` even for `sys.exit(0)`. Suppress that banner for
+    empty/None/integer exit codes (silent in CPython), and for a non-integer
+    message like `sys.exit("boom")` write only the message to stderr.
+    """
+
+    def hook(out):
+        if _is_systemexit(out):
+            evalue = (out.get("evalue") or "").strip()
+            if evalue not in ("", "None"):
+                try:
+                    int(evalue)
+                except ValueError:
+                    sys.stderr.write(f"{evalue}\n")
+                    sys.stderr.flush()
+            return
+        display_output(out, output_image)
+
+    return hook
+
+
 def exec_command(
     session: Annotated[
         Optional[str], typer.Option("-s", "--session", help="Session name")
@@ -110,17 +223,28 @@ def exec_command(
     ] = None,
     timeout: Annotated[
         Optional[float],
-        typer.Option("--timeout", help="Timeout in seconds for code execution"),
+        typer.Option(
+            "--timeout",
+            help="Seconds to wait without output before failing (0 for no limit)",
+        ),
     ] = 30.0,
+    env: Annotated[
+        Optional[List[str]],
+        typer.Option(
+            "--env",
+            help=(
+                "Set an environment variable in the remote kernel as KEY=VALUE. "
+                "Repeat for multiple variables."
+            ),
+        ),
+    ] = None,
 ):
     """Execute code in a session"""
     from colab_cli.common import state
 
+    env_vars = _parse_env_vars(env)
     name = state.resolve_session(session)
-    s = state.store.get(name)
-    if not s:
-        typer.echo(f"[colab] Session '{name}' not found.")
-        raise typer.Exit(1)
+    s = state.get_session(name)
 
     code_blocks = []
     if file:
@@ -166,9 +290,10 @@ def exec_command(
         on_session_started=on_sess_started,
     )
     try:
-        # Ensure we are in /content which is the standard Colab working directory
         runtime.execute_code(
-            "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"
+            "import os, warnings; "
+            "warnings.filterwarnings('ignore', message='To exit: use'); "
+            "os.makedirs('/content', exist_ok=True); os.chdir('/content')"
         )
     except Exception as e:
         if is_terminal_error(e):
@@ -185,7 +310,7 @@ def exec_command(
         state.store.add(s)
 
         for i, block in enumerate(code_blocks):
-            code = block["code"]
+            code = _build_env_prelude(env_vars) + block["code"]
             identifier = None
             if is_nb:
                 title_match = TITLE_REGEX.search(code)
@@ -210,7 +335,7 @@ def exec_command(
 
             outputs = runtime.execute_code(
                 code,
-                output_hook=lambda o: display_output(o, output_image),
+                output_hook=_make_script_output_hook(output_image),
                 timeout=timeout,
             )
             if "cell" in block:
@@ -225,6 +350,9 @@ def exec_command(
                     "cell_id": block.get("id"),
                 },
             )
+            cell_exit_code = _exit_code_from_outputs(outputs)
+            if cell_exit_code != 0:
+                raise typer.Exit(cell_exit_code)
     finally:
         s.running = None
         state.store.add(s)
@@ -248,10 +376,7 @@ def repl(
     from colab_cli.common import state
 
     name = state.resolve_session(session)
-    s = state.store.get(name)
-    if not s:
-        typer.echo(f"[colab] Session '{name}' not found.")
-        raise typer.Exit(1)
+    s = state.get_session(name)
 
     def on_started(kid):
         s.kernel_id = kid
@@ -270,7 +395,6 @@ def repl(
         on_session_started=on_sess_started,
     )
     try:
-        # Ensure we are in /content which is the standard Colab working directory
         runtime.execute_code(
             "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"
         )
@@ -325,38 +449,6 @@ def repl(
             state.store.add(s)
 
 
-def console(
-    session: Annotated[
-        Optional[str], typer.Option("-s", "--session", help="Session name")
-    ] = None,
-):
-    """Connect to raw TTY console"""
-    from colab_cli.common import state
-
-    name = state.resolve_session(session)
-    s = state.store.get(name)
-    if not s:
-        typer.echo(f"[colab] Session '{name}' not found.")
-        raise typer.Exit(1)
-    state.history.log_event(s.name, "console_started", {})
-    s.running = "console"
-    state.store.add(s)
-    try:
-        connect_console(s)
-    except Exception as e:
-        if is_terminal_error(e):
-            typer.echo(
-                f"[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
-            )
-            state.prune_session(name)
-            raise typer.Exit(1)
-        raise e
-    finally:
-        s.running = None
-        state.store.add(s)
-
-
 def register(app: typer.Typer):
     app.command(name="exec")(exec_command)
     app.command()(repl)
-    app.command()(console)

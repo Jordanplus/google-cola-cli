@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Dict, Optional, Tuple, Iterator, IO
 
 import filelock
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SessionState(BaseModel):
@@ -27,21 +27,53 @@ class SessionState(BaseModel):
     token: str
     url: str
     endpoint: str
+    token_expires_at: Optional[datetime] = None
     variant: str = "DEFAULT"
     accelerator: str = "NONE"
+    machine_shape: str = "STANDARD"
     kernel_id: Optional[str] = None
     session_id: Optional[str] = None
     last_execution: Optional[Tuple[str, Optional[str], str]] = None
     running: Optional[str] = None
-    keep_alive_pid: Optional[int] = None
+
+
+class UpdateNotice(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    affects: str
+    message: str
 
 
 class Settings(BaseModel):
     update_url: str = "https://pypi.org/pypi/google-colab-cli/json"
+    notices_url: str = (
+        "https://raw.githubusercontent.com/googlecolab/google-colab-cli/"
+        "refs/tags/notices/notices.json"
+    )
     last_check: Optional[datetime] = None
     enable_update_check: bool = True
-    # Highest version seen on the update source; cached for the banner.
     latest_version: Optional[str] = None
+    update_notices: list[UpdateNotice] = Field(default_factory=list)
+    use_public_api: bool = False
+    public_api_supported: Optional[bool] = None
+    tunnel_api_supported: Optional[bool] = None
+
+
+_OWNER_ONLY_MODE = 0o600
+
+
+def private_opener(path: str, flags: int) -> int:
+    """Opens `path` for `open(opener=...)` and returns its file descriptor.
+
+    New files are created readable only by the owner.
+    """
+    return os.open(path, flags, _OWNER_ONLY_MODE)
+
+
+def make_private(path: str) -> None:
+    """Restricts an existing file to owner-only access, ignoring errors."""
+    with contextlib.suppress(OSError):
+        os.chmod(path, _OWNER_ONLY_MODE)
 
 
 class _LockedFileStore:
@@ -57,6 +89,7 @@ class _LockedFileStore:
         # lock. We want them to actually serialize via the underlying file lock.
         self._rwlock = filelock.ReadWriteLock(self.lock_path, is_singleton=False)
         self._ensure_dir()
+        make_private(self.path)
 
     def _ensure_dir(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -80,7 +113,7 @@ class _LockedFileStore:
     @contextlib.contextmanager
     def _lock_exclusive(self) -> Iterator[IO]:
         with self._rwlock.write_lock():
-            with open(self.path, "a+") as f:
+            with open(self.path, "a+", opener=private_opener) as f:
                 yield f
 
 
@@ -126,7 +159,9 @@ class StateStore(_LockedFileStore):
             return {}
 
     def _save_raw(self, f, sessions: Dict[str, SessionState]):
-        content = json.dumps({k: v.model_dump() for k, v in sessions.items()}, indent=2)
+        content = json.dumps(
+            {k: v.model_dump(mode="json") for k, v in sessions.items()}, indent=2
+        )
         self._write_data(f, content)
 
     def add(self, state: SessionState):

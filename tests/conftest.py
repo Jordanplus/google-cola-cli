@@ -12,8 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+import os
 from unittest.mock import MagicMock
+
+import keyring
+import keyring.backends.null
+import pytest
+import typer
+
+from colab_cli.auth import AuthProvider
+
+
+def pytest_configure():
+    """Permanently disable the host OS keyring for the pytest process."""
+    os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    keyring.set_keyring(keyring.backends.null.Keyring())
+
+
+@pytest.fixture(autouse=True)
+def block_real_browser(monkeypatch):
+    """Never launch the host browser during unit tests.
+
+    On Linux CI `webbrowser.open` silently fails, but on Windows/macOS it opens
+    real tabs for any test that reaches a browser-opening path unmocked.
+    """
+    monkeypatch.setattr("webbrowser.open", lambda *a, **k: False)
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +48,18 @@ def mock_common_state(mocker):
     mock_state.store = MagicMock()
     mock_state.client = MagicMock()
     mock_state.history = MagicMock()
+    mock_state.auth_provider = AuthProvider.OAUTH2
+    mock_state.config_path = None
+
+    # Token refresh is covered in test_common.py; elsewhere just read the store.
+    def get_session(name, ignore_missing_session=False):
+        s = mock_state.store.get(name)
+        if not s and not ignore_missing_session:
+            typer.echo(f"[colab] Session '{name}' not found.")
+            raise typer.Exit(1)
+        return s
+
+    mock_state.get_session.side_effect = get_session
 
     # Default behavior for sync_sessions
     mock_state.sync_sessions.return_value = ({}, [])
